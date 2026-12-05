@@ -45,7 +45,7 @@ from kvm import extract_portable, portable_dir, resolve_deskflow
 from lanshare import LanShare
 from settings_dialog import SettingsDialog
 
-APP_VERSION = "2.8.2"
+APP_VERSION = "2.8.3"
 LOG_FILE = Path(tempfile.gettempdir()) / "Airflow.log"
 
 VK_F1 = 0x70
@@ -105,13 +105,27 @@ def ensure_uxplay_runtime() -> Path | None:
             fresh = False
         if not fresh:
             log(f"runtime: 复制 uxplay 到固定目录 {stable}")
-            stable.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(src, stable, dirs_exist_ok=True)
             try:
+                stable.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(src, stable, dirs_exist_ok=True)
                 marker.write_text(APP_VERSION, encoding="utf-8")
-            except OSError:
-                pass
+                log("runtime: 复制完成")
+            except (OSError, shutil.Error) as exc:
+                # 常见原因：旧 uxplay 进程占用了文件；直接沿用现有副本即可
+                log(f"runtime: 复制失败（{exc}），继续使用现有文件")
     return exe if exe.is_file() else None
+
+
+def kill_orphan_uxplay() -> None:
+    """清理没有 Airflow 托管的残留 uxplay（上次异常退出留下的）。"""
+    try:
+        res = subprocess.run(["taskkill", "/IM", "uxplay.exe", "/F"],
+                             capture_output=True, text=True, timeout=15,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if res.returncode == 0:
+            log("清理残留 uxplay 进程")
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def _firewall_rule_ok(exe: Path) -> bool:
@@ -843,6 +857,7 @@ class ReceiverWindow(QWidget):
     # ---------- Bonjour / 键盘共享 ----------
     def _prepare_runtime(self) -> None:
         """启动前加固：固定运行目录、防火墙放行、Bonjour 守护、IP 变化检测。"""
+        kill_orphan_uxplay()  # 先清掉上次崩溃残留的 uxplay，避免文件被占用/窗口乱弹
         exe = ensure_uxplay_runtime()
         if exe is not None:
             ensure_firewall_rule(exe)
