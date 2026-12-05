@@ -85,6 +85,7 @@ class Settings:
     monitor_index: int = 0             # 全屏使用的显示器（QGuiApplication.screens() 顺序）
     audio_enabled: bool = True         # 传输音频（关闭时给 uxplay 传 -as 0）
     legacy_ports: bool = True          # 使用标准 AirPlay 端口（-p，兼容性最好）
+    video_sink: str = "auto"           # 视频渲染器：auto | d3d11videosink | d3d12videosink
     flip_mode: str = "none"            # none | h | v | i
     rotate_mode: str = "none"          # none | r | l
     hide_cursor: bool = True           # 全屏投屏时闲置自动隐藏鼠标指针
@@ -122,6 +123,8 @@ class Settings:
             args += ["-as", "0"]
         if self.legacy_ports:
             args.append("-p")  # 标准端口 7000/7010/7100，避免随机端口导致连接失败
+        if self.video_sink and self.video_sink != "auto":
+            args += ["-vs", self.video_sink]  # 指定渲染器（默认 auto）
         args += ["-vsync", "no"]
         return args
 

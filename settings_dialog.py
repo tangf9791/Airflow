@@ -120,10 +120,19 @@ class SettingsDialog(QDialog):
         preset_row.addWidget(sharp_btn)
         preset_row.addStretch(1)
 
+        self.sink_combo = QComboBox()
+        for label, val in (("自动（推荐）", "auto"),
+                           ("D3D11（低延迟）", "d3d11videosink"),
+                           ("D3D12", "d3d12videosink")):
+            self.sink_combo.addItem(label, val)
+        self.sink_combo.setCurrentIndex(max(0, self.sink_combo.findData(settings.video_sink)))
+        self.sink_combo.setToolTip("视频渲染器；默认自动。若画面异常可手动切换。")
+
         vform.addRow("画质预设：", preset_row)
         vform.addRow("视频尺寸：", self.size_combo)
         vform.addRow("视频画质：", self.quality_combo)
         vform.addRow("帧率：", self.fps_combo)
+        vform.addRow("渲染器：", self.sink_combo)
         vform.addRow("", self.audio_check)
         vform.addRow("", self.legacy_check)
         vform.addRow("翻转：", self.flip_combo)
@@ -407,8 +416,14 @@ class SettingsDialog(QDialog):
 
     def _test_network(self) -> None:
         import netopt
-        q = netopt.ping_quality(self._settings.last_client_ip)
-        QMessageBox.information(self, "网络质量", netopt.format_quality(q))
+        ip = self._settings.last_client_ip
+        if not ip:
+            QMessageBox.information(
+                self, "网络质量",
+                "还没有记录到 Mac 的地址。\n先让 Mac 连接一次投屏，再回来测。")
+            return
+        d = netopt.diagnose_link(ip)
+        QMessageBox.information(self, "网络质量（路由器 vs Mac）", netopt.format_link(d))
 
     def _apply_net_tuning(self) -> None:
         import netopt
@@ -465,6 +480,7 @@ class SettingsDialog(QDialog):
         self.size_combo.setCurrentIndex(self.size_combo.findData(d.video_size))
         self.quality_combo.setCurrentIndex(self.quality_combo.findData(d.video_quality))
         self.fps_combo.setCurrentIndex(self.fps_combo.findData(d.fps))
+        self.sink_combo.setCurrentIndex(max(0, self.sink_combo.findData(d.video_sink)))
         self.audio_check.setChecked(d.audio_enabled)
         self.legacy_check.setChecked(d.legacy_ports)
         self.flip_combo.setCurrentIndex(self.flip_combo.findData(d.flip_mode))
@@ -495,6 +511,7 @@ class SettingsDialog(QDialog):
         s.video_size = self.size_combo.currentData()
         s.video_quality = self.quality_combo.currentData()
         s.fps = self.fps_combo.currentData()
+        s.video_sink = self.sink_combo.currentData() or "auto"
         s.audio_enabled = self.audio_check.isChecked()
         s.legacy_ports = self.legacy_check.isChecked()
         s.flip_mode = self.flip_combo.currentData()

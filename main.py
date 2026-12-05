@@ -45,7 +45,7 @@ from kvm import extract_portable, portable_dir, resolve_deskflow
 from lanshare import LanShare
 from settings_dialog import SettingsDialog
 
-APP_VERSION = "2.8.3"
+APP_VERSION = "2.8.4"
 LOG_FILE = Path(tempfile.gettempdir()) / "Airflow.log"
 
 VK_F1 = 0x70
@@ -1201,6 +1201,7 @@ class ReceiverWindow(QWidget):
             embed_sdl_window(target, int(self.winId()))
             self._child_hwnd = target
             log(f"uxplay video window embedded: hwnd={target:#x} "
+                f"class={get_window_class(target)} "
                 f"stream={self._stream_size} present={self._active_present}")
             self._status.hide()
             self._lan_label.hide()

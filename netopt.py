@@ -57,6 +57,69 @@ def ping_quality(ip: str, count: int = 15) -> dict:
     }
 
 
+def _log(msg: str) -> None:
+    try:
+        from datetime import datetime
+        import tempfile
+        p = Path(tempfile.gettempdir()) / "Airflow.log"
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] net: {msg}\n")
+    except OSError:
+        pass
+
+
+def default_gateway() -> str:
+    code, out = _run(["powershell", "-NoProfile", "-Command",
+                      "(Get-NetRoute -DestinationPrefix 0.0.0.0/0 | "
+                      "Sort-Object RouteMetric | Select-Object -First 1).NextHop"], timeout=25)
+    for line in reversed(out.strip().splitlines()):
+        line = line.strip()
+        if line and line[0].isdigit():
+            return line
+    return ""
+
+
+def diagnose_link(mac_ip: str, count: int = 15) -> dict:
+    """同时测到路由器（有线基线）与到 Mac（Wi-Fi 段），定位卡顿来源。"""
+    gw = default_gateway()
+    res = {"gateway_ip": gw,
+           "gateway": ping_quality(gw, count) if gw else None,
+           "mac": ping_quality(mac_ip, count)}
+    g = res["gateway"]
+    m = res["mac"]
+    _log(f"gateway={gw} " + (f"gw_avg={g['avg']:.1f}ms loss={g['loss']:.0f}% " if g and g.get("ok") else "gw=NA ")
+         + (f"mac_avg={m['avg']:.1f}ms jitter={m['max'] - m['min']:.1f}ms loss={m['loss']:.0f}%"
+            if m.get("ok") else f"mac=NA {m.get('error', '')}"))
+    return res
+
+
+def _brief(q: dict) -> str:
+    if not q or not q.get("ok"):
+        return "无法测量（" + str((q or {}).get("error", "未知")) + "）"
+    jitter = q["max"] - q["min"]
+    if q["avg"] < 5 and q["loss"] == 0 and jitter < 10:
+        verdict = "很好"
+    elif q["avg"] < 20 and q["loss"] < 5:
+        verdict = "一般"
+    else:
+        verdict = "较差"
+    return (f"{q['avg']:.1f} ms（最小 {q['min']:.1f} / 最大 {q['max']:.1f}，"
+            f"抖动 {jitter:.1f} ms，丢包 {q['loss']:.0f}%）→ {verdict}")
+
+
+def format_link(d: dict) -> str:
+    lines = []
+    if d.get("gateway"):
+        lines.append(f"到路由器（有线）：{_brief(d['gateway'])}")
+    else:
+        lines.append("到路由器：未能识别网关")
+    lines.append(f"到 Mac（Wi‑Fi）：{_brief(d['mac'])}")
+    lines.append("")
+    lines.append("判断方法：路由器这段很好、Mac 这段一般/较差 → 瓶颈在 Wi‑Fi 空口；")
+    lines.append("两段都差 → 问题在电脑或系统负载。")
+    return "\n".join(lines)
+
+
 def format_quality(q: dict) -> str:
     if not q.get("ok"):
         return "网络质量：无法测量\n" + str(q.get("error", ""))
