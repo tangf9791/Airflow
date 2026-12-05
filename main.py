@@ -45,7 +45,7 @@ from kvm import extract_portable, portable_dir, resolve_deskflow
 from lanshare import LanShare
 from settings_dialog import SettingsDialog
 
-APP_VERSION = "2.7.9"
+APP_VERSION = "2.8.0"
 LOG_FILE = Path(tempfile.gettempdir()) / "Airflow.log"
 
 VK_F1 = 0x70
@@ -456,6 +456,16 @@ user32.CallNextHookEx.argtypes = [ctypes.c_void_p, ctypes.c_int,
 user32.CallNextHookEx.restype = ctypes.c_ssize_t
 kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.OpenProcess.restype = ctypes.c_void_p
+kernel32.SetPriorityClass.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+kernel32.SetPriorityClass.restype = wintypes.BOOL
+kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+kernel32.CloseHandle.restype = wintypes.BOOL
+kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+kernel32.CreateMutexW.restype = ctypes.c_void_p
+kernel32.GetLastError.argtypes = []
+kernel32.GetLastError.restype = wintypes.DWORD
 
 
 class GlobalHotkeyHook:
@@ -812,6 +822,24 @@ class ReceiverWindow(QWidget):
             return shlex.split(raw)  # 完全自定义（调试用）
         return self._settings.uxplay_args()
 
+    @staticmethod
+    def _boost_priority(proc: QProcess) -> None:
+        """把 uxplay 提到高优先级，减少系统繁忙时的掉帧。"""
+        try:
+            pid = int(proc.processId())
+            if not pid:
+                return
+            handle = kernel32.OpenProcess(0x0200, False, pid)  # PROCESS_SET_INFORMATION
+            if not handle:
+                return
+            try:
+                kernel32.SetPriorityClass(handle, 0x00000080)  # HIGH_PRIORITY_CLASS
+            finally:
+                kernel32.CloseHandle(handle)
+            log("uxplay: 已提升进程优先级")
+        except OSError:
+            pass
+
     # ---------- Bonjour / 键盘共享 ----------
     def _prepare_runtime(self) -> None:
         """启动前加固：固定运行目录、防火墙放行、Bonjour 守护、IP 变化检测。"""
@@ -914,6 +942,7 @@ class ReceiverWindow(QWidget):
         proc.finished.connect(lambda code, st, p=proc: self._on_uxplay_finished(code, st, p))
         proc.errorOccurred.connect(lambda err, p=proc: self._on_uxplay_error(err, p))
         proc.start()
+        QTimer.singleShot(500, lambda p=proc: self._boost_priority(p))
         self._proc = proc
         self._connected = False
         self._connected_at = None
@@ -1495,6 +1524,13 @@ def main() -> int:
             screenshot = sys.argv[sys.argv.index("--screenshot") + 1]
         except IndexError:
             screenshot = None
+    # 单实例保护：避免同时启动两个 Airflow（重复占屏、重复占用资源）
+    if smoke_seconds is None and not no_uxplay:
+        mutex = kernel32.CreateMutexW(None, False, "Global\\AirflowReceiverMutex")
+        if mutex and kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            log("another Airflow instance is running, exit")
+            return 0
+
     set_prevent_sleep(settings.prevent_sleep)  # 主线程上申请，随进程存活
     log(f"mode: standalone={settings.standalone} no_uxplay={no_uxplay} "
         f"smoke={smoke_seconds} display={settings.display_mode} "

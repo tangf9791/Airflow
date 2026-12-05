@@ -109,6 +109,18 @@ class SettingsDialog(QDialog):
         self.rotate_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.rotate_combo.setToolTip("画面旋转 90°（-r R|L）。")
 
+        preset_row = QHBoxLayout()
+        smooth_btn = QPushButton("流畅优先 1080p / 60")
+        smooth_btn.setToolTip("Wi-Fi 投屏最稳的组合：1080p、60 帧、H.264。")
+        smooth_btn.clicked.connect(lambda: self._apply_preset("1920x1080", 60, "standard"))
+        sharp_btn = QPushButton("清晰优先 1440p / 60")
+        sharp_btn.setToolTip("画面更清楚，带宽更高；网络好时用。")
+        sharp_btn.clicked.connect(lambda: self._apply_preset("2560x1440", 60, "high"))
+        preset_row.addWidget(smooth_btn)
+        preset_row.addWidget(sharp_btn)
+        preset_row.addStretch(1)
+
+        vform.addRow("画质预设：", preset_row)
         vform.addRow("视频尺寸：", self.size_combo)
         vform.addRow("视频画质：", self.quality_combo)
         vform.addRow("帧率：", self.fps_combo)
@@ -333,6 +345,11 @@ class SettingsDialog(QDialog):
         root.addLayout(btn_row)
 
     # ---------------- 交互逻辑 ----------------
+    def _apply_preset(self, size: str, fps: int, quality: str) -> None:
+        self.size_combo.setCurrentIndex(self.size_combo.findData(size))
+        self.fps_combo.setCurrentIndex(self.fps_combo.findData(fps))
+        self.quality_combo.setCurrentIndex(self.quality_combo.findData(quality))
+
     def _on_size_changed(self, _idx: int) -> None:
         # 选 4K 时自动切换到高画质（H.265）
         if self.size_combo.currentData() == "3840x2160":
