@@ -309,6 +309,13 @@ class SettingsDialog(QDialog):
         about.setStyleSheet("color:#999; font-size:12px;")
         about.setWordWrap(True)
 
+        net_btn = QPushButton("测网络质量（到 Mac）")
+        net_btn.setToolTip("ping 上次连接的 Mac，显示延迟 / 抖动 / 丢包，判断卡顿是否来自 Wi-Fi。")
+        net_btn.clicked.connect(self._test_network)
+        tune_btn = QPushButton("网络优化（需管理员）")
+        tune_btn.setToolTip("关闭网卡节能、解除 Windows 网络限流；执行后按 F5 重启投屏。")
+        tune_btn.clicked.connect(self._apply_net_tuning)
+
         diag_btn = QPushButton("网络诊断")
         diag_btn.setToolTip("检查 IP / Bonjour / 防火墙 / 进程，排查 iPad、Mac 搜不到本机的问题。")
         diag_btn.clicked.connect(self._diagnose)
@@ -319,8 +326,14 @@ class SettingsDialog(QDialog):
         gform.addRow("", self.tray_check)
         gform.addRow("", self.minimize_check)
         gform.addRow("", self.sound_check)
+        net_row = QHBoxLayout()
+        net_row.addWidget(net_btn)
+        net_row.addWidget(tune_btn)
+        net_row.addWidget(diag_btn)
+        net_row.addStretch(1)
+
         gform.addRow("", about)
-        gform.addRow("", diag_btn)
+        gform.addRow("", net_row)
 
         tabs.addTab(video_tab, "视频")
         tabs.addTab(display_tab, "显示")
@@ -391,6 +404,20 @@ class SettingsDialog(QDialog):
         self.kvm_status.setText(self._deskflow_status(self._settings))
         if exe is None:
             QMessageBox.warning(self, "Deskflow", "解压失败，请检查安装包。")
+
+    def _test_network(self) -> None:
+        import netopt
+        q = netopt.ping_quality(self._settings.last_client_ip)
+        QMessageBox.information(self, "网络质量", netopt.format_quality(q))
+
+    def _apply_net_tuning(self) -> None:
+        import netopt
+        if QMessageBox.question(
+                self, "网络优化",
+                "将关闭网卡节能、解除 Windows 网络限流（需要管理员权限，会弹一次 UAC）。\n\n"
+                "继续吗？") != QMessageBox.StandardButton.Yes:
+            return
+        QMessageBox.information(self, "网络优化", netopt.apply_tuning())
 
     def _diagnose(self) -> None:
         try:
