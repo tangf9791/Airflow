@@ -79,15 +79,22 @@ def default_gateway() -> str:
     return ""
 
 
+def _is_streaming() -> bool:
+    code, out = _run(["tasklist", "/FI", "IMAGENAME eq uxplay.exe"])
+    return "uxplay.exe" in out.lower()
+
+
 def diagnose_link(mac_ip: str, count: int = 15) -> dict:
     """同时测到路由器（有线基线）与到 Mac（Wi-Fi 段），定位卡顿来源。"""
     gw = default_gateway()
     res = {"gateway_ip": gw,
+           "streaming": _is_streaming(),
            "gateway": ping_quality(gw, count) if gw else None,
            "mac": ping_quality(mac_ip, count)}
     g = res["gateway"]
     m = res["mac"]
-    _log(f"gateway={gw} " + (f"gw_avg={g['avg']:.1f}ms loss={g['loss']:.0f}% " if g and g.get("ok") else "gw=NA ")
+    _log(f"target={mac_ip} family={'v6' if ':' in mac_ip else 'v4'} gateway={gw} "
+         + (f"gw_avg={g['avg']:.1f}ms loss={g['loss']:.0f}% " if g and g.get("ok") else "gw=NA ")
          + (f"mac_avg={m['avg']:.1f}ms jitter={m['max'] - m['min']:.1f}ms loss={m['loss']:.0f}%"
             if m.get("ok") else f"mac=NA {m.get('error', '')}"))
     return res
@@ -114,6 +121,11 @@ def format_link(d: dict) -> str:
     else:
         lines.append("到路由器：未能识别网关")
     lines.append(f"到 Mac（Wi‑Fi）：{_brief(d['mac'])}")
+    if d.get("streaming"):
+        lines.append("")
+        lines.append("⚠ 这次是在投屏过程中测量的：ping 会与视频抢空口，")
+        lines.append("   延迟/抖动偏高属正常（关键看丢包率）。想看链路本底，")
+        lines.append("   请先让 Mac 断开投屏再测一次。")
     lines.append("")
     lines.append("判断方法：路由器这段很好、Mac 这段一般/较差 → 瓶颈在 Wi‑Fi 空口；")
     lines.append("两段都差 → 问题在电脑或系统负载。")

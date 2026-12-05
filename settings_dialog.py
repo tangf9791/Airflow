@@ -512,6 +512,8 @@ class SettingsDialog(QDialog):
         s.video_quality = self.quality_combo.currentData()
         s.fps = self.fps_combo.currentData()
         s.video_sink = self.sink_combo.currentData() or "auto"
+        s.last_client_ip = self._settings.last_client_ip
+        s.last_ip = self._settings.last_ip
         s.audio_enabled = self.audio_check.isChecked()
         s.legacy_ports = self.legacy_check.isChecked()
         s.flip_mode = self.flip_combo.currentData()
