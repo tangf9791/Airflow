@@ -45,7 +45,7 @@ from kvm import extract_portable, portable_dir, resolve_deskflow
 from lanshare import LanShare
 from settings_dialog import SettingsDialog
 
-APP_VERSION = "2.8.1"
+APP_VERSION = "2.8.2"
 LOG_FILE = Path(tempfile.gettempdir()) / "Airflow.log"
 
 VK_F1 = 0x70
@@ -701,7 +701,7 @@ class ReceiverWindow(QWidget):
         self._last_cursor: tuple[int, int] | None = None
         self._cursor_idle_since = time.monotonic()
 
-        self.setWindowTitle(APP_NAME)
+        self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
         self.setStyleSheet("background-color: #000000;")
         self.setWindowIcon(self._load_app_icon())
 
@@ -954,7 +954,8 @@ class ReceiverWindow(QWidget):
 
         warn = "" if self._bonjour_ok else "\n⚠ Apple Bonjour 未就绪，iPad 可能搜不到本机"
         self._status.setText(
-            f"等待 iPad 投屏连接…{warn}\n设备名：{self._settings.device_name}\n\n"
+            f"等待 iPad 投屏连接…{warn}\n设备名：{self._settings.device_name}\n"
+            f"版本：{APP_VERSION}\n\n"
             f"按 F1 设置 · F5 重启投屏 · 按 ESC 或 Q 退出"
         )
         self._update_lan_ui()
@@ -1369,7 +1370,8 @@ class ReceiverWindow(QWidget):
             return
         warn = "" if self._bonjour_ok else "\n⚠ Apple Bonjour 未就绪"
         self._status.setText(
-            f"等待 iPad 投屏连接…{warn}\n设备名：{self._settings.device_name}\n\n"
+            f"等待 iPad 投屏连接…{warn}\n设备名：{self._settings.device_name}\n"
+            f"版本：{APP_VERSION}\n\n"
             f"按 F1 设置 · F5 重启投屏 · 按 ESC 或 Q 退出")
 
     def _copy_lan_link(self) -> None:
@@ -1515,6 +1517,10 @@ class ReceiverWindow(QWidget):
 
 # ================= 入口 =================
 def main() -> int:
+    if "--version" in sys.argv:
+        print(f"Airflow {APP_VERSION}")
+        log(f"version: {APP_VERSION}")
+        return 0
     settings = load_settings()
     if "--standalone" in sys.argv:
         settings.standalone = True  # 仅本次运行生效
