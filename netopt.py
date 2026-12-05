@@ -79,15 +79,32 @@ def default_gateway() -> str:
     return ""
 
 
+def arp_v4_for_mac(mac: str) -> str:
+    """从 ARP 表按 MAC 找 IPv4 地址（用于 IPv4/IPv6 对照测量）。"""
+    if not mac:
+        return ""
+    norm = mac.replace("-", ":").upper()
+    code, out = _run(["arp", "-a"], timeout=20)
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            ip, hw = parts[0], parts[1].replace("-", ":").upper()
+            if hw == norm:
+                return ip
+    return ""
+
+
 def _is_streaming() -> bool:
     code, out = _run(["tasklist", "/FI", "IMAGENAME eq uxplay.exe"])
     return "uxplay.exe" in out.lower()
 
 
-def diagnose_link(mac_ip: str, count: int = 15) -> dict:
+def diagnose_link(mac_ip: str, mac: str = "", count: int = 15) -> dict:
     """同时测到路由器（有线基线）与到 Mac（Wi-Fi 段），定位卡顿来源。"""
     gw = default_gateway()
+    alt = arp_v4_for_mac(mac) if (":" in mac_ip and mac) else ""
     res = {"gateway_ip": gw,
+           "alt": ping_quality(alt, count) if alt else None,
            "streaming": _is_streaming(),
            "gateway": ping_quality(gw, count) if gw else None,
            "mac": ping_quality(mac_ip, count)}
@@ -121,6 +138,8 @@ def format_link(d: dict) -> str:
     else:
         lines.append("到路由器：未能识别网关")
     lines.append(f"到 Mac（Wi‑Fi）：{_brief(d['mac'])}")
+    if d.get("alt"):
+        lines.append(f"到 Mac（IPv4 对照）：{_brief(d['alt'])}")
     if d.get("streaming"):
         lines.append("")
         lines.append("⚠ 这次是在投屏过程中测量的：ping 会与视频抢空口，")

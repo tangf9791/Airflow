@@ -100,6 +100,7 @@ class Settings:
     ask_on_connect: bool = False       # 客户端连接时弹出快速选择窗口
     last_ip: str = ""                  # 上次运行时的局域网 IP（用于检测变化）
     last_client_ip: str = ""           # 上次连接的 iPad/Mac 地址（网络质量测量用）
+    last_client_mac: str = ""          # 上次连接设备 MAC（用于查 IPv4）
     kvm_enabled: bool = False          # 随程序启动 Deskflow 键盘共享
     lan_share: bool = False            # 局域网分享 Mac 客户端下载页
     deskflow_path: str = ""            # Deskflow 可执行文件路径（空=自动检测/内置）

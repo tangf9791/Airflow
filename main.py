@@ -45,7 +45,7 @@ from kvm import extract_portable, portable_dir, resolve_deskflow
 from lanshare import LanShare
 from settings_dialog import SettingsDialog
 
-APP_VERSION = "2.8.5"
+APP_VERSION = "2.8.6"
 LOG_FILE = Path(tempfile.gettempdir()) / "Airflow.log"
 
 VK_F1 = 0x70
@@ -1270,6 +1270,13 @@ class ReceiverWindow(QWidget):
         if not data:
             return
         log("uxplay: " + data)
+        mo_mac = re.search(r"deviceID\s*=\s*([0-9A-Fa-f:]{17})", data)
+        if mo_mac:
+            mac = mo_mac.group(1).upper()
+            if mac != self._settings.last_client_mac:
+                self._settings.last_client_mac = mac
+                save_settings(self._settings)
+                log(f"client mac: {mac}")
         mo_ip = re.search(r"Remote:\s*([0-9a-fA-F:.]+)", data)
         if mo_ip:
             ip = mo_ip.group(1)

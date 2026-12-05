@@ -422,7 +422,7 @@ class SettingsDialog(QDialog):
                 self, "网络质量",
                 "还没有记录到 Mac 的地址。\n先让 Mac 连接一次投屏，再回来测。")
             return
-        d = netopt.diagnose_link(ip)
+        d = netopt.diagnose_link(ip, self._settings.last_client_mac)
         QMessageBox.information(self, "网络质量（路由器 vs Mac）", netopt.format_link(d))
 
     def _apply_net_tuning(self) -> None:
