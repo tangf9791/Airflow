@@ -45,7 +45,7 @@ from kvm import extract_portable, portable_dir, resolve_deskflow
 from lanshare import LanShare
 from settings_dialog import SettingsDialog
 
-APP_VERSION = "2.8.8"
+APP_VERSION = "2.8.9"
 LOG_FILE = Path(tempfile.gettempdir()) / "Airflow.log"
 
 VK_F1 = 0x70
@@ -1059,6 +1059,10 @@ class ReceiverWindow(QWidget):
                         self._start_kvm()
                     else:
                         self._stop_kvm()
+                if old.force_ipv4 != new.force_ipv4:
+                    import netopt
+                    msg = netopt.set_ipv6_enabled(not new.force_ipv4)
+                    log(f"ipv6 setting: {msg}")
                 if old.lan_share != new.lan_share or old.kvm_enabled != new.kvm_enabled:
                     self._ensure_lan_share()
                 self._update_lan_ui()

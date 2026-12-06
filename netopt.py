@@ -183,6 +183,37 @@ def format_quality(q: dict) -> str:
             f"判定：{verdict}")
 
 
+def _shell32():
+    import ctypes
+    s = ctypes.windll.shell32
+    s.ShellExecuteW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p,
+                                ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_int]
+    s.ShellExecuteW.restype = ctypes.c_void_p
+    return s
+
+
+def ipv6_enabled(adapter: str = "Ethernet") -> bool:
+    code, out = _run(["powershell", "-NoProfile", "-Command",
+                      f"(Get-NetAdapterBinding -Name '{adapter}' -ComponentID ms_tcpip6).Enabled"],
+                     timeout=25)
+    return "true" in out.lower()
+
+
+def set_ipv6_enabled(enabled: bool, adapter: str = "Ethernet") -> str:
+    """开启/关闭指定网卡的 IPv6（需管理员权限）。"""
+    cmd = "Enable-NetAdapterBinding" if enabled else "Disable-NetAdapterBinding"
+    script = f"{cmd} -Name '{adapter}' -ComponentID ms_tcpip6"
+    try:
+        rc = _shell32().ShellExecuteW(None, "runas", "powershell.exe",
+                                      f'-NoProfile -Command "{script}"', None, 0)
+    except OSError as exc:
+        return f"调用失败：{exc}"
+    if rc <= 32:
+        return "未执行（可能取消了管理员授权）"
+    _log(f"ipv6 {'enabled' if enabled else 'disabled'} on {adapter}")
+    return f"已{'开启' if enabled else '关闭'} {adapter} 的 IPv6（管理员授权）"
+
+
 def apply_tuning() -> str:
     """以管理员权限执行网络调优（会弹一次 UAC）。"""
     script = Path(tempfile.gettempdir()) / "airflow_netopt.ps1"

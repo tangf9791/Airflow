@@ -325,6 +325,12 @@ class SettingsDialog(QDialog):
         tune_btn.setToolTip("关闭网卡节能、解除 Windows 网络限流；执行后按 F5 重启投屏。")
         tune_btn.clicked.connect(self._apply_net_tuning)
 
+        self.ipv4_check = QCheckBox("强制 IPv4（关闭以太网 IPv6）")
+        self.ipv4_check.setChecked(settings.force_ipv4)
+        self.ipv4_check.setToolTip(
+            "运营商 IPv6 前缀频繁变化时，Mac 可能搜不到或连不上投屏。\n"
+            "开启后会关闭以太网的 IPv6（需管理员授权），强制走 IPv4。")
+
         diag_btn = QPushButton("网络诊断")
         diag_btn.setToolTip("检查 IP / Bonjour / 防火墙 / 进程，排查 iPad、Mac 搜不到本机的问题。")
         diag_btn.clicked.connect(self._diagnose)
@@ -342,6 +348,7 @@ class SettingsDialog(QDialog):
         net_row.addStretch(1)
 
         gform.addRow("", about)
+        gform.addRow("", self.ipv4_check)
         gform.addRow("", net_row)
 
         tabs.addTab(video_tab, "视频")
@@ -502,6 +509,7 @@ class SettingsDialog(QDialog):
         self.minimize_check.setChecked(d.minimize_to_tray)
         self.sound_check.setChecked(d.connect_sound)
         self.kvm_check.setChecked(d.kvm_enabled)
+        self.ipv4_check.setChecked(d.force_ipv4)
         self.lan_check.setChecked(d.lan_share)
 
     def result_settings(self) -> Settings:
@@ -512,6 +520,7 @@ class SettingsDialog(QDialog):
         s.video_quality = self.quality_combo.currentData()
         s.fps = self.fps_combo.currentData()
         s.video_sink = self.sink_combo.currentData() or "auto"
+        s.force_ipv4 = self.ipv4_check.isChecked()
         s.last_client_ip = self._settings.last_client_ip
         s.last_ip = self._settings.last_ip
         s.audio_enabled = self.audio_check.isChecked()
