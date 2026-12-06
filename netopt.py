@@ -13,14 +13,18 @@ _TUNING_PS = r"""
 $ErrorActionPreference = "SilentlyContinue"
 reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile" /v NetworkThrottlingIndex /t REG_DWORD /d 4294967295 /f | Out-Null
 reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile" /v SystemResponsiveness /t REG_DWORD /d 10 /f | Out-Null
+$log = @()
 Get-NetAdapter | Where-Object { $_.Status -eq "Up" } | ForEach-Object {
     $name = $_.Name
-    foreach ($p in @("Energy Efficient Ethernet", "Green Ethernet", "Power Saving Mode",
-                     "Ultra Low Power Mode", "Gigabit Lite", "Interrupt Moderation")) {
-        if ($p -eq "Interrupt Moderation") { continue }
-        Set-NetAdapterAdvancedProperty -Name $name -DisplayName $p -DisplayValue "Disabled" -ErrorAction SilentlyContinue
-    }
+    Get-NetAdapterAdvancedProperty -Name $name -ErrorAction SilentlyContinue |
+        Where-Object { $_.DisplayName -match "Energy|Green|Power Saving|Idle Power|Ultra Low" } |
+        ForEach-Object {
+            $dn = $_.DisplayName
+            Set-NetAdapterAdvancedProperty -Name $name -DisplayName $dn -DisplayValue "Disabled" -ErrorAction SilentlyContinue
+            $log += ($name + " / " + $dn + " -> Disabled")
+        }
 }
+$log | Out-File -FilePath "$env:TEMP\airflow_netopt_result.txt" -Encoding utf8
 Write-Output "airflow-netopt-done"
 """
 
