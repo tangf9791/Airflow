@@ -80,18 +80,33 @@ def default_gateway() -> str:
 
 
 def arp_v4_for_mac(mac: str) -> str:
-    """从 ARP 表按 MAC 找 IPv4 地址（用于 IPv4/IPv6 对照测量）。"""
+    """从 ARP 表按 MAC 找 IPv4；只接受与 PC 同网段（同 /24）的地址，避免误匹配。"""
     if not mac:
         return ""
     norm = mac.replace("-", ":").upper()
+    prefix = local_ip().rsplit(".", 1)[0] + "." if local_ip().count(".") == 3 else ""
     code, out = _run(["arp", "-a"], timeout=20)
     for line in out.splitlines():
         parts = line.split()
         if len(parts) >= 2:
             ip, hw = parts[0], parts[1].replace("-", ":").upper()
-            if hw == norm:
+            if hw == norm and prefix and ip.startswith(prefix):
                 return ip
     return ""
+
+
+def local_ip() -> str:
+    """PC 的局域网 IPv4。"""
+    import socket
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("223.5.5.5", 80))
+            return s.getsockname()[0]
+        finally:
+            s.close()
+    except OSError:
+        return ""
 
 
 def _is_streaming() -> bool:
@@ -104,6 +119,7 @@ def diagnose_link(mac_ip: str, mac: str = "", count: int = 15) -> dict:
     gw = default_gateway()
     alt = arp_v4_for_mac(mac) if (":" in mac_ip and mac) else ""
     res = {"gateway_ip": gw,
+           "mac_ip": mac_ip,
            "alt": ping_quality(alt, count) if alt else None,
            "streaming": _is_streaming(),
            "gateway": ping_quality(gw, count) if gw else None,
@@ -137,7 +153,7 @@ def format_link(d: dict) -> str:
         lines.append(f"到路由器（有线）：{_brief(d['gateway'])}")
     else:
         lines.append("到路由器：未能识别网关")
-    lines.append(f"到 Mac（Wi‑Fi）：{_brief(d['mac'])}")
+    lines.append(f"到 Mac（{d.get('mac_ip') or '?'}）：{_brief(d['mac'])}")
     if d.get("alt"):
         lines.append(f"到 Mac（IPv4 对照）：{_brief(d['alt'])}")
     if d.get("streaming"):
