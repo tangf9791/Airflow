@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import pytest  # noqa: E402
 from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 import config  # noqa: E402
@@ -245,15 +246,20 @@ def test_uxplay_output_connect_disconnect_and_dnssd(tmp_path, monkeypatch):
 
 def test_diagnose_link_streaming_flag(monkeypatch):
     monkeypatch.setattr(netopt, "default_gateway", lambda: "192.168.10.1")
+    monkeypatch.setattr(netopt, "detect_vpn_conflicts", lambda: [])
     monkeypatch.setattr(
         netopt,
         "ping_quality",
-        lambda ip, count=15: {
+        lambda ip, count=20: {
             "ok": True,
             "ip": ip,
             "min": 1.0,
             "avg": 2.0,
+            "p50": 2.0,
+            "p95": 3.0,
+            "p99": 3.0,
             "max": 3.0,
+            "jitter_p95": 1.0,
             "sent": count,
             "lost": 0,
             "loss": 0.0,
@@ -262,7 +268,84 @@ def test_diagnose_link_streaming_flag(monkeypatch):
     idle = netopt.diagnose_link("192.168.10.241", streaming=False)
     assert idle["streaming"] is False
     assert "投屏过程中测量" not in netopt.format_link(idle)
+    assert "P95 3.0" in netopt.format_link(idle)
 
     busy = netopt.diagnose_link("192.168.10.241", streaming=True)
     assert busy["streaming"] is True
     assert "投屏过程中测量" in netopt.format_link(busy)
+
+
+def test_uxplay_args_negotiation_and_telemetry():
+    s120 = config.Settings(
+        video_size="2560x1440",
+        video_quality="high",
+        fps=120,
+        fps_telemetry=True,
+    )
+    args120 = s120.uxplay_args()
+    assert "-s" in args120
+    assert args120[args120.index("-s") + 1] == "2560x1440@120"
+    assert "-fps" in args120
+    assert args120[args120.index("-fps") + 1] == "120"
+    assert "-nofreeze" in args120
+    assert "-FPSdata" in args120
+
+    s30 = config.Settings(
+        video_size="2560x1440",
+        fps=30,
+        fps_telemetry=False,
+    )
+    args30 = s30.uxplay_args()
+    assert args30[args30.index("-s") + 1] == "2560x1440"
+    assert "-fps" not in args30
+    assert "-FPSdata" not in args30
+    assert "-nofreeze" in args30
+
+
+def test_classify_uxplay_fps_telemetry():
+    e1 = airflow_main._classify_uxplay_event("video stream rate: 119.8 fps")
+    assert e1["fps"] == 119.8
+    assert e1["is_fps_only"] is True
+
+    e2 = airflow_main._classify_uxplay_event("FPS: 60.0")
+    assert e2["fps"] == 60.0
+    assert e2["is_fps_only"] is True
+
+    e3 = airflow_main._classify_uxplay_event(
+        "Begin streaming to GStreamer video pipeline\nFPS: 120.0"
+    )
+    assert e3["fps"] == 120.0
+    assert e3["connected"] is True
+    assert e3["is_fps_only"] is False
+
+
+def test_percentile_and_vpn_hint():
+    vals = [1.0, 2.0, 3.0, 4.0, 10.0]
+    assert netopt._percentile(vals, 50.0) == 3.0
+    assert netopt._percentile(vals, 95.0) == pytest.approx(8.8)
+    assert netopt._percentile([], 95.0) == 0.0
+
+    text = netopt.format_link(
+        {
+            "gateway": {"ok": True, "min": 1.0, "avg": 1.5, "p95": 2.0, "max": 2.5, "jitter_p95": 0.5, "loss": 0.0},
+            "mac_ip": "192.168.10.241",
+            "mac": {"ok": True, "min": 1.5, "avg": 2.5, "p95": 5.0, "max": 8.0, "jitter_p95": 2.5, "loss": 0.0},
+            "vpn_conflicts": ["FlClash（Meta Tunnel）持有组播路由 224.0.0.0/4"],
+            "streaming": False,
+        }
+    )
+    assert "FlClash" in text
+    assert "224.0.0.0/4" in text
+
+
+def test_log_rotation(tmp_path, monkeypatch):
+    log_path = tmp_path / "Airflow.log"
+    old_path = tmp_path / "Airflow.log.old"
+    log_path.write_bytes(b"x" * (airflow_main._MAX_LOG_BYTES + 10))
+    monkeypatch.setattr(airflow_main, "LOG_FILE", log_path)
+
+    airflow_main.log("rotated check")
+    assert old_path.is_file()
+    assert log_path.is_file()
+    assert "rotated check" in log_path.read_text(encoding="utf-8")
+

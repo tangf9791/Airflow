@@ -108,6 +108,7 @@ class Settings:
     last_client_ip: str = ""           # 上次连接的 iPad/Mac 地址（网络质量测量用）
     last_client_mac: str = ""          # 上次连接设备 MAC（用于查 IPv4）
     force_ipv4: bool = True            # 关闭以太网 IPv6，强制 AirPlay 走 IPv4（避免前缀变动导致掉线）
+    fps_telemetry: bool = True         # 启用 uxplay -FPSdata 实时帧率遥测
     kvm_enabled: bool = False          # 随程序启动 Deskflow 键盘共享
     lan_share: bool = False            # 局域网分享 Mac 客户端下载页
     deskflow_path: str = ""            # Deskflow 可执行文件路径（空=自动检测/内置）
@@ -120,7 +121,8 @@ class Settings:
         if self.video_quality == "high":
             args.append("-h265")
         if self.video_size != "auto":
-            args += ["-s", self.video_size]
+            size_arg = f"{self.video_size}@{self.fps}" if self.fps > 30 else self.video_size
+            args += ["-s", size_arg]
         if self.fps != 30:
             args += ["-fps", str(self.fps)]
         if self.flip_mode in ("h", "v", "i"):
@@ -133,7 +135,9 @@ class Settings:
             args.append("-p")  # 标准端口 7000/7010/7100，避免随机端口导致连接失败
         if self.video_sink and self.video_sink != "auto":
             args += ["-vs", self.video_sink]  # 指定渲染器（默认 auto）
-        args += ["-vsync", "no"]
+        args += ["-vsync", "no", "-nofreeze"]
+        if self.fps_telemetry:
+            args.append("-FPSdata")
         return args
 
 

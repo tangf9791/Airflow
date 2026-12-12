@@ -1,5 +1,19 @@
 # 更新日志
 
+## v2.9.1
+
+- 低延迟视频协商：设置尺寸且帧率 > 30 时向 uxplay 传递 `-s <w>x<h>@<fps>`，并启用 `-nofreeze` 与实时帧率遥测 `-FPSdata`（状态角标显示实测 FPS，日志节流防刷屏）
+- 日志自动轮转：`Airflow.log` 超过 2MB 自动备份为 `Airflow.log.old`
+- 深度网络优化：关闭物理网卡中断节流（Interrupt Moderation）与流控（Flow Control）、开启 Windows AFD UDP 快速发送路径（`FastSendDatagramThreshold=1500`），并回显实际修改项
+- 链路质量测速升级：20 次采样增加 P50 / P95 / P99 尾延迟统计；网络诊断与测速自动检测 FlClash / Tailscale 等 VPN/TUN 组播路由冲突并给出绕行建议
+
+## v2.9.0
+
+- 新增统一物理局域网检测模块 `netutil.py`，彻底过滤 FlClash（`198.18.0.0/15`）、Tailscale（`100.64.0.0/10`）、WSL/Hyper-V 等虚拟网卡，修复假 IP 触发误判
+- 修复 Bonjour 服务卡在 `STOP_PENDING` 导致 AirPlay 广播注册失败（`-65563`）的问题，并在主界面直接给出注册失败告警
+- 修复防火墙校验缺少 `verbose` 导致每次启动重复弹 UAC 的问题（兼容中英文输出）
+- 修复投屏断连未回收状态、1:1 窗口分辨率算入边框（16×20px 偏差）、保存设置清空 `last_client_mac` / `window_rect`、全局热键误拦截组合键及测速阻塞 UI 假死等问题
+
 ## v2.8.9
 
 - 新增「强制 IPv4（关闭以太网 IPv6）」选项（设置 → 常规，默认开启）：

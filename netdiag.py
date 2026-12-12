@@ -36,6 +36,17 @@ def diagnose() -> str:
         v6 = "true" in out.lower()
         lines.append(f"网卡 IPv6 绑定：{adapter} -> {'开启' if v6 else '已关闭 ✓'}")
 
+        code, nic_out = _run([
+            "powershell", "-NoProfile", "-Command",
+            f"Get-NetAdapterAdvancedProperty -Name '{safe_adapter}' -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.RegistryKeyword -in @('*EEE','*InterruptModeration','*FlowControl','PowerSavingMode','EnableGreenEthernet') } | "
+            "ForEach-Object { \"$($_.DisplayName): $($_.DisplayValue)\" }",
+        ], timeout=15)
+        if code == 0 and nic_out.strip():
+            lines.append("网卡低延迟参数：")
+            for row in nic_out.strip().splitlines():
+                lines.append(f"  · {row.strip()}")
+
     code, out = _run(["sc", "query", "Bonjour Service"])
     up = out.upper()
     if code != 0:
@@ -71,4 +82,17 @@ def diagnose() -> str:
 
     code, out = _run(["tasklist", "/FI", "IMAGENAME eq deskflow.exe"])
     lines.append("Deskflow 进程：" + ("运行中 ✓" if "deskflow.exe" in out.lower() else "未运行"))
+
+    try:
+        from netopt import detect_vpn_conflicts
+        conflicts = detect_vpn_conflicts()
+    except Exception:  # noqa: BLE001
+        conflicts = []
+    if conflicts:
+        lines.append("VPN/TUN 路由检查：⚠ 发现活跃虚拟网卡")
+        for c in conflicts:
+            lines.append(f"  · {c}")
+        lines.append("  建议在代理 TUN 绕行列表加入：192.168.10.0/24、224.0.0.0/4、*.local")
+    else:
+        lines.append("VPN/TUN 路由检查：无活跃冲突 ✓")
     return "\n".join(lines)

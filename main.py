@@ -46,8 +46,9 @@ from lanshare import LanShare
 from netutil import is_lan_ipv4, local_ip
 from settings_dialog import SettingsDialog
 
-APP_VERSION = "2.9.0"
+APP_VERSION = "2.9.1"
 LOG_FILE = Path(tempfile.gettempdir()) / "Airflow.log"
+_MAX_LOG_BYTES = 2 * 1024 * 1024
 
 VK_F1 = 0x70
 VK_F2 = 0x71
@@ -61,7 +62,12 @@ IDC_ARROW = 32512
 
 
 def log(msg: str) -> None:
-    r"""极简日志，便于排查（%TEMP%\Airflow.log）。"""
+    r"""极简日志，便于排查（%TEMP%\Airflow.log，超过 2MB 自动轮转）。"""
+    try:
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size > _MAX_LOG_BYTES:
+            os.replace(LOG_FILE, LOG_FILE.with_suffix(".log.old"))
+    except OSError:
+        pass
     try:
         with open(LOG_FILE, "a", encoding="utf-8") as f:
             f.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}\n")
@@ -630,7 +636,7 @@ class GlobalHotkeyHook:
 
 
 def _classify_uxplay_event(data: str) -> dict:
-    """解析 uxplay 日志输出片段，提取设备信息、连接/断开与 mDNS 错误事件。"""
+    """解析 uxplay 日志输出片段，提取设备信息、连接/断开、mDNS 错误与帧率遥测。"""
     evt: dict = {
         "mac": "",
         "ip": "",
@@ -638,6 +644,8 @@ def _classify_uxplay_event(data: str) -> dict:
         "connected": False,
         "disconnected": False,
         "dnssd_failed": False,
+        "fps": None,
+        "is_fps_only": False,
     }
     if not data:
         return evt
@@ -662,6 +670,31 @@ def _classify_uxplay_event(data: str) -> dict:
             or "Output window was closed" in data
             or "raop_rtp_mirror stopped" in data):
         evt["disconnected"] = True
+
+    fps_pat = re.compile(r"(?:\bfps\b\s*[:=]\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*fps\b)", re.I)
+    non_empty = [ln.strip() for ln in data.splitlines() if ln.strip()]
+    fps_lines = 0
+    for ln in non_empty:
+        mo_fps = fps_pat.search(ln)
+        if mo_fps:
+            val_str = mo_fps.group(1) or mo_fps.group(2)
+            try:
+                evt["fps"] = float(val_str)
+                fps_lines += 1
+            except ValueError:
+                pass
+    if (
+        evt["fps"] is not None
+        and non_empty
+        and fps_lines == len(non_empty)
+        and not evt["mac"]
+        and not evt["ip"]
+        and not evt["model"]
+        and not evt["connected"]
+        and not evt["disconnected"]
+        and not evt["dnssd_failed"]
+    ):
+        evt["is_fps_only"] = True
     return evt
 
 
@@ -817,6 +850,8 @@ class ReceiverWindow(QWidget):
         self._connected_at: datetime | None = None
         self._client_type = "other"
         self._stream_size: tuple[int, int] | None = None
+        self._live_fps: float | None = None
+        self._last_fps_log = 0.0
         self._active_present = "fullscreen"
         self._present_requested = False
         self._lan_requested = False
@@ -1077,6 +1112,7 @@ class ReceiverWindow(QWidget):
         self._connected_at = None
         self._client_type = "other"
         self._stream_size = None
+        self._live_fps = None
         self._active_present = "fullscreen"
         if self._chooser is not None:
             self._chooser.hide()
@@ -1394,6 +1430,7 @@ class ReceiverWindow(QWidget):
         self._connected_at = None
         self._client_type = "other"
         self._stream_size = None
+        self._live_fps = None
         self._child_hwnd = 0
         if self._chooser is not None:
             self._chooser.hide()
@@ -1406,8 +1443,16 @@ class ReceiverWindow(QWidget):
         data = bytes(proc.readAllStandardOutput()).decode("utf-8", "replace").strip()
         if not data:
             return
-        log("uxplay: " + data)
         evt = _classify_uxplay_event(data)
+        if evt["fps"] is not None:
+            self._live_fps = evt["fps"]
+        if evt["is_fps_only"]:
+            now = time.monotonic()
+            if now - self._last_fps_log >= 30.0:
+                self._last_fps_log = now
+                log(f"uxplay fps: {self._live_fps:.1f}")
+        else:
+            log("uxplay: " + data)
         if evt["mac"] and evt["mac"] != self._settings.last_client_mac:
             self._settings.last_client_mac = evt["mac"]
             save_settings(self._settings)
@@ -1576,8 +1621,10 @@ class ReceiverWindow(QWidget):
             state += f" {secs // 3600:02d}:{secs % 3600 // 60:02d}:{secs % 60:02d}"
         size = "原机" if s.video_size == "auto" else s.video_size
         fps = "默认" if s.fps == 30 else str(s.fps)
+        live = (f" · 实测 {self._live_fps:.1f}fps"
+                if self._connected and self._live_fps is not None else "")
         self._overlay.set_text(
-            f"{s.device_name} · {size} @ {fps}fps · {state}")
+            f"{s.device_name} · {size} @ {fps}fps{live} · {state}")
         self._overlay.place(self._target_screen())
         if not self._overlay.isVisible():
             self._overlay.show()

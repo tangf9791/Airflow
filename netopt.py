@@ -16,14 +16,31 @@ _TUNING_PS = r"""
 $ErrorActionPreference = "SilentlyContinue"
 reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile" /v NetworkThrottlingIndex /t REG_DWORD /d 4294967295 /f | Out-Null
 reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile" /v SystemResponsiveness /t REG_DWORD /d 10 /f | Out-Null
-$log = @()
-Get-NetAdapter | Where-Object { $_.Status -eq "Up" } | ForEach-Object {
+reg add "HKLM\SYSTEM\CurrentControlSet\Services\AFD\Parameters" /v FastSendDatagramThreshold /t REG_DWORD /d 1500 /f | Out-Null
+$log = @(
+    "Windows Multimedia: NetworkThrottlingIndex -> 0xFFFFFFFF, SystemResponsiveness -> 10",
+    "Windows UDP Stack: AFD FastSendDatagramThreshold -> 1500"
+)
+$adapters = @(Get-NetAdapter -Physical | Where-Object { $_.Status -eq "Up" })
+if ($adapters.Count -eq 0) {
+    $adapters = @(Get-NetAdapter | Where-Object { $_.Status -eq "Up" -and $_.Name -notmatch "FlClash|Tailscale|vEthernet|WSL|Bluetooth|Loopback|Tunnel" })
+}
+$targetKeywords = @("*EEE", "AdvancedEEE", "EnableGreenEthernet", "PowerSavingMode", "*InterruptModeration", "*FlowControl")
+$adapters | ForEach-Object {
     $name = $_.Name
     Get-NetAdapterAdvancedProperty -Name $name -ErrorAction SilentlyContinue |
-        Where-Object { $_.DisplayName -match "Energy|Green|Power Saving|Idle Power|Ultra Low" } |
+        Where-Object {
+            ($targetKeywords -contains $_.RegistryKeyword) -or
+            ($_.DisplayName -match "Energy|Green|Power Saving|Idle Power|Ultra Low|Interrupt Moderation|Flow Control")
+        } |
         ForEach-Object {
             $dn = $_.DisplayName
             $rk = $_.RegistryKeyword
+            $before = $_.DisplayValue
+            if ([string]$_.RegistryValue -eq "0") {
+                $log += ("{0} / {1}: {2} (already Disabled)" -f $name, $dn, $before)
+                return
+            }
             $ok = $false
             if ($rk) {
                 $err = $null
@@ -38,15 +55,28 @@ Get-NetAdapter | Where-Object { $_.Status -eq "Up" } | ForEach-Object {
                 }
             }
             if ($ok) {
-                $log += ($name + " / " + $dn + " -> Disabled")
+                $log += ("{0} / {1}: {2} -> Disabled" -f $name, $dn, $before)
             } else {
-                $log += ($name + " / " + $dn + " -> Failed")
+                $log += ("{0} / {1}: {2} -> Failed" -f $name, $dn, $before)
             }
         }
 }
 $log | Out-File -FilePath "$env:TEMP\airflow_netopt_result.txt" -Encoding utf8
 Write-Output "airflow-netopt-done"
 """
+
+
+def _percentile(sorted_vals: list[float], pct: float) -> float:
+    """计算已排序列表的百分位数（线性插值）。"""
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    idx = (len(sorted_vals) - 1) * (pct / 100.0)
+    lo = int(idx)
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    frac = idx - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
 
 
 def _run(cmd: list[str], timeout: int = 20) -> tuple[int, str]:
@@ -58,8 +88,8 @@ def _run(cmd: list[str], timeout: int = 20) -> tuple[int, str]:
         return -1, str(exc)
 
 
-def ping_quality(ip: str, count: int = 15) -> dict:
-    """ping 客户端，返回 min/avg/max 延迟与丢包率（毫秒）。"""
+def ping_quality(ip: str, count: int = 20) -> dict:
+    """ping 客户端，返回 min/avg/p50/p95/p99/max 延迟与丢包率（毫秒）。"""
     if not ip:
         return {"ok": False, "error": "还没有记录到 Mac 的地址（先让 Mac 连接一次）"}
     flag = "-6" if ":" in ip else "-4"
@@ -69,16 +99,63 @@ def ping_quality(ip: str, count: int = 15) -> dict:
     if not times:
         return {"ok": False, "error": f"ping 不通 {ip}\n{out[-200:]}".strip()}
     lost = max(0, count - len(times))
+    st = sorted(times)
+    p50 = _percentile(st, 50.0)
+    p95 = _percentile(st, 95.0)
+    p99 = _percentile(st, 99.0)
     return {
         "ok": True,
         "ip": ip,
-        "min": min(times),
-        "avg": sum(times) / len(times),
-        "max": max(times),
+        "min": st[0],
+        "avg": sum(st) / len(st),
+        "p50": p50,
+        "p95": p95,
+        "p99": p99,
+        "max": st[-1],
+        "jitter_p95": max(0.0, p95 - p50),
         "sent": count,
         "lost": lost,
         "loss": lost / count * 100,
     }
+
+
+def detect_vpn_conflicts() -> list[str]:
+    """检测持有组播路由（224.0.0.0/4）或正在运行的 VPN/TUN 虚拟网卡。"""
+    ps = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$mcast = @(Get-NetRoute -DestinationPrefix '224.0.0.0/4' | Select-Object -ExpandProperty InterfaceAlias)
+$up = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | ForEach-Object {
+    [PSCustomObject]@{
+        Name = $_.Name
+        Desc = $_.InterfaceDescription
+        HasMcast = ($mcast -contains $_.Name)
+    }
+})
+$up | ConvertTo-Json -Compress
+"""
+    code, out = _run(["powershell", "-NoProfile", "-Command", ps], timeout=15)
+    if code != 0 or not out.strip():
+        return []
+    import json
+    try:
+        parsed = json.loads(out.strip())
+    except ValueError:
+        return []
+    rows = [parsed] if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+    vpn_kw = ("clash", "mihomo", "meta tunnel", "tailscale", "wireguard", "wintun", "tap-", "cfw")
+    conflicts: list[str] = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        name = str(r.get("Name") or "")
+        desc = str(r.get("Desc") or "")
+        combined = f"{name} {desc}".lower()
+        if any(k in combined for k in vpn_kw):
+            if r.get("HasMcast"):
+                conflicts.append(f"{name}（{desc}）持有组播路由 224.0.0.0/4")
+            else:
+                conflicts.append(f"{name}（{desc}）运行中")
+    return conflicts
 
 
 def _log(msg: str) -> None:
@@ -108,7 +185,7 @@ def arp_v4_for_mac(mac: str) -> str:
     return ""
 
 
-def diagnose_link(mac_ip: str, mac: str = "", count: int = 15,
+def diagnose_link(mac_ip: str, mac: str = "", count: int = 20,
                   streaming: bool = False) -> dict:
     """同时测到路由器（有线基线）与到 Mac（Wi-Fi 段），定位卡顿来源。"""
     gw = default_gateway()
@@ -117,13 +194,16 @@ def diagnose_link(mac_ip: str, mac: str = "", count: int = 15,
            "mac_ip": mac_ip,
            "alt": ping_quality(alt, count) if alt else None,
            "streaming": streaming,
+           "vpn_conflicts": detect_vpn_conflicts(),
            "gateway": ping_quality(gw, count) if gw else None,
            "mac": ping_quality(mac_ip, count)}
     g = res["gateway"]
     m = res["mac"]
     _log(f"target={mac_ip} family={'v6' if ':' in mac_ip else 'v4'} gateway={gw} "
-         + (f"gw_avg={g['avg']:.1f}ms loss={g['loss']:.0f}% " if g and g.get("ok") else "gw=NA ")
-         + (f"mac_avg={m['avg']:.1f}ms jitter={m['max'] - m['min']:.1f}ms loss={m['loss']:.0f}%"
+         + (f"gw_avg={g['avg']:.1f}ms gw_p95={g.get('p95', g['max']):.1f}ms loss={g['loss']:.0f}% "
+            if g and g.get("ok") else "gw=NA ")
+         + (f"mac_avg={m['avg']:.1f}ms mac_p95={m.get('p95', m['max']):.1f}ms "
+            f"jitter={m['max'] - m['min']:.1f}ms loss={m['loss']:.0f}%"
             if m.get("ok") else f"mac=NA {m.get('error', '')}"))
     return res
 
@@ -131,15 +211,16 @@ def diagnose_link(mac_ip: str, mac: str = "", count: int = 15,
 def _brief(q: dict) -> str:
     if not q or not q.get("ok"):
         return "无法测量（" + str((q or {}).get("error", "未知")) + "）"
-    jitter = q["max"] - q["min"]
-    if q["avg"] < 5 and q["loss"] == 0 and jitter < 10:
+    p95 = q.get("p95", q["max"])
+    jitter = q.get("jitter_p95", q["max"] - q["min"])
+    if q["avg"] < 5 and p95 < 10 and q["loss"] == 0:
         verdict = "很好"
-    elif q["avg"] < 20 and q["loss"] < 5:
+    elif q["avg"] < 20 and p95 < 35 and q["loss"] < 5:
         verdict = "一般"
     else:
         verdict = "较差"
-    return (f"{q['avg']:.1f} ms（最小 {q['min']:.1f} / 最大 {q['max']:.1f}，"
-            f"抖动 {jitter:.1f} ms，丢包 {q['loss']:.0f}%）→ {verdict}")
+    return (f"平均 {q['avg']:.1f} / P95 {p95:.1f} / 最大 {q['max']:.1f} ms"
+            f"（抖动 {jitter:.1f} ms，丢包 {q['loss']:.0f}%）→ {verdict}")
 
 
 def format_link(d: dict) -> str:
@@ -151,6 +232,12 @@ def format_link(d: dict) -> str:
     lines.append(f"到 Mac（{d.get('mac_ip') or '?'}）：{_brief(d['mac'])}")
     if d.get("alt"):
         lines.append(f"到 Mac（IPv4 对照）：{_brief(d['alt'])}")
+    if d.get("vpn_conflicts"):
+        lines.append("")
+        lines.append("⚠ 检测到 VPN/TUN 虚拟网卡（可能干扰 mDNS/AirPlay）：")
+        for c in d["vpn_conflicts"]:
+            lines.append(f"   - {c}")
+        lines.append("   建议在 FlClash / Surge 等代理的 TUN 绕行列表加入：192.168.10.0/24、224.0.0.0/4、*.local")
     if d.get("streaming"):
         lines.append("")
         lines.append("⚠ 这次是在投屏过程中测量的：ping 会与视频抢空口，")
@@ -165,11 +252,15 @@ def format_link(d: dict) -> str:
 def format_quality(q: dict) -> str:
     if not q.get("ok"):
         return "网络质量：无法测量\n" + str(q.get("error", ""))
-    jitter = q["max"] - q["min"]
-    verdict = "很好" if q["avg"] < 5 and q["loss"] == 0 and jitter < 10 else (
-        "一般（可能有卡顿）" if q["avg"] < 20 and q["loss"] < 5 else "较差（容易卡顿）")
+    p50 = q.get("p50", q["avg"])
+    p95 = q.get("p95", q["max"])
+    p99 = q.get("p99", q["max"])
+    jitter = q.get("jitter_p95", q["max"] - q["min"])
+    verdict = "很好" if q["avg"] < 5 and p95 < 10 and q["loss"] == 0 else (
+        "一般（可能有卡顿）" if q["avg"] < 20 and p95 < 35 and q["loss"] < 5 else "较差（容易卡顿）")
     return (f"目标：{q['ip']}\n"
-            f"延迟：最小 {q['min']:.1f} / 平均 {q['avg']:.1f} / 最大 {q['max']:.1f} ms\n"
+            f"延迟：最小 {q['min']:.1f} / P50 {p50:.1f} / 平均 {q['avg']:.1f} / "
+            f"P95 {p95:.1f} / P99 {p99:.1f} / 最大 {q['max']:.1f} ms\n"
             f"抖动：{jitter:.1f} ms    丢包：{q['lost']}/{q['sent']}（{q['loss']:.0f}%）\n"
             f"判定：{verdict}")
 
@@ -220,8 +311,14 @@ def set_ipv6_enabled(enabled: bool, adapter: str = "") -> str:
 
 
 def apply_tuning() -> str:
-    """以管理员权限执行网络调优（会弹一次 UAC）。"""
-    script = Path(tempfile.gettempdir()) / "airflow_netopt.ps1"
+    """以管理员权限执行网络调优（会弹一次 UAC），并回读实际变更明细。"""
+    tmp = Path(tempfile.gettempdir())
+    script = tmp / "airflow_netopt.ps1"
+    result_file = tmp / "airflow_netopt_result.txt"
+    try:
+        result_file.unlink(missing_ok=True)
+    except OSError:
+        pass
     try:
         script.write_text(_TUNING_PS, encoding="utf-8-sig")
     except OSError as exc:
@@ -229,9 +326,22 @@ def apply_tuning() -> str:
     try:
         rc = _shell32().ShellExecuteW(
             None, "runas", "powershell.exe",
-            f'-NoProfile -ExecutionPolicy Bypass -File "{script}"', None, 1)
+            f'-NoProfile -ExecutionPolicy Bypass -File "{script}"', None, 0)
         if not rc or int(rc) <= 32:
             return "未执行（可能取消了管理员授权）"
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if result_file.is_file() and result_file.stat().st_size > 0:
+                time.sleep(0.15)
+                try:
+                    details = result_file.read_text(encoding="utf-8-sig", errors="replace").strip()
+                except OSError:
+                    details = ""
+                if details:
+                    _log("tuning applied:\n" + details)
+                    return f"网络优化已完成（按 F5 重启投屏生效）：\n\n{details}"
+                break
+            time.sleep(0.25)
         return "已请求管理员权限执行，完成后按 F5 重启投屏生效。"
     except OSError as exc:
         return f"调用失败：{exc}"

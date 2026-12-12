@@ -118,6 +118,11 @@ class SettingsDialog(QDialog):
             "开启后 uxplay 固定监听标准端口，Mac/iPad 更容易连接。\n"
             "如果连接异常可以尝试关闭。")
 
+        self.telemetry_check = QCheckBox("启用实时帧率遥测（-FPSdata）")
+        self.telemetry_check.setChecked(settings.fps_telemetry)
+        self.telemetry_check.setToolTip(
+            "让 uxplay 输出客户端实时帧率统计；开启状态角标时可看到实测 FPS。")
+
         self.flip_combo = QComboBox()
         for label, val in FLIP_MODES:
             self.flip_combo.addItem(label, val)
@@ -144,6 +149,7 @@ class SettingsDialog(QDialog):
         vform.addRow("渲染器：", self.sink_combo)
         vform.addRow("", self.audio_check)
         vform.addRow("", self.legacy_check)
+        vform.addRow("", self.telemetry_check)
         vform.addRow("翻转：", self.flip_combo)
         vform.addRow("旋转：", self.rotate_combo)
         hint = QLabel("修改视频设置后会重启投屏服务")
@@ -330,9 +336,11 @@ class SettingsDialog(QDialog):
         self._net_btn = QPushButton("测网络质量（到 Mac）")
         self._net_btn.setToolTip("ping 上次连接的 Mac，显示延迟 / 抖动 / 丢包，判断卡顿是否来自 Wi-Fi。")
         self._net_btn.clicked.connect(self._test_network)
-        tune_btn = QPushButton("网络优化（需管理员）")
-        tune_btn.setToolTip("关闭网卡节能、解除 Windows 网络限流；执行后按 F5 重启投屏。")
-        tune_btn.clicked.connect(self._apply_net_tuning)
+        self._tune_btn = QPushButton("网络优化（需管理员）")
+        self._tune_btn.setToolTip(
+            "关闭网卡节能 / 中断节流 / 流控，并优化 Windows UDP 与多媒体网络栈；\n"
+            "执行后按 F5 重启投屏生效。")
+        self._tune_btn.clicked.connect(self._apply_net_tuning)
 
         self.ipv4_check = QCheckBox("强制 IPv4（关闭以太网 IPv6）")
         self.ipv4_check.setChecked(settings.force_ipv4)
@@ -352,7 +360,7 @@ class SettingsDialog(QDialog):
         gform.addRow("", self.sound_check)
         net_row = QHBoxLayout()
         net_row.addWidget(self._net_btn)
-        net_row.addWidget(tune_btn)
+        net_row.addWidget(self._tune_btn)
         net_row.addWidget(self._diag_btn)
         net_row.addStretch(1)
 
@@ -476,10 +484,15 @@ class SettingsDialog(QDialog):
         import netopt
         if QMessageBox.question(
                 self, "网络优化",
-                "将关闭网卡节能、解除 Windows 网络限流（需要管理员权限，会弹一次 UAC）。\n\n"
-                "继续吗？") != QMessageBox.StandardButton.Yes:
+                "将关闭网卡节能 / 中断节流 / 流控，并优化 Windows UDP 与多媒体网络栈\n"
+                "（需要管理员权限，会弹一次 UAC）。\n\n继续吗？") != QMessageBox.StandardButton.Yes:
             return
-        QMessageBox.information(self, "网络优化", netopt.apply_tuning())
+
+        def _show(res) -> None:
+            text = f"优化失败：{res}" if isinstance(res, Exception) else str(res)
+            QMessageBox.information(self, "网络优化", text)
+
+        self._run_bg(self._tune_btn, "优化中…", netopt.apply_tuning, _show)
 
     def _diagnose(self) -> None:
         import netdiag
@@ -531,6 +544,7 @@ class SettingsDialog(QDialog):
         self.sink_combo.setCurrentIndex(max(0, self.sink_combo.findData(d.video_sink)))
         self.audio_check.setChecked(d.audio_enabled)
         self.legacy_check.setChecked(d.legacy_ports)
+        self.telemetry_check.setChecked(d.fps_telemetry)
         self.flip_combo.setCurrentIndex(self.flip_combo.findData(d.flip_mode))
         self.rotate_combo.setCurrentIndex(self.rotate_combo.findData(d.rotate_mode))
         self.mode_combo.setCurrentIndex(self.mode_combo.findData(d.display_mode))
@@ -568,6 +582,7 @@ class SettingsDialog(QDialog):
         s.window_rect = list(self._settings.window_rect)
         s.audio_enabled = self.audio_check.isChecked()
         s.legacy_ports = self.legacy_check.isChecked()
+        s.fps_telemetry = self.telemetry_check.isChecked()
         s.flip_mode = self.flip_combo.currentData()
         s.rotate_mode = self.rotate_combo.currentData()
         s.display_mode = self.mode_combo.currentData()
