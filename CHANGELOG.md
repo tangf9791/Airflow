@@ -1,5 +1,12 @@
 # 更新日志
 
+## v2.11.0
+
+- **方案 A 相对位移鼠标引擎**：接管 Mac 期间锁定并彻底隐藏 Windows 系统光标（退出/失焦/崩溃自动恢复），以 250Hz 零丢像素累加器发送相对位移 `(dx, dy)`，配合 Mac 触控板天然从当前光标接续，不撞屏、不跳变、可跨屏滑入 MacBook 主屏
+- **消除拖拽卡顿与修饰键失效**：Mac 伴侣移除触发 250ms 抑制的 `CGWarpMouseCursorPosition`，改用零抑制 `CGEventSource`；修复修饰键走 `.flagsChanged` 注入
+- **接管触发与多桌面快捷键分层**：设置 → Mac 控制 新增「接管触发方式」（点击画面自动接管 + F4 切换 / 仅 F4 切换）与「`Alt+Tab` 归属」（切回 Windows / 切换 Mac `⌘+Tab`）；`Ctrl+Win+←→` 与 `Win+Tab` 始终自动释放并交给 Windows 多桌面
+- **辅助功能 TCC 签名自愈**：`companion.sh` 升级前重置旧 TCC 绑定避免签名变更导致勾选假生效；菜单栏未获权时醒目显示 `Airflow ⚠` 并支持一键直达系统设置
+
 ## v2.10.1
 
 - 修复 macOS 15+ 本地网络权限提示期间 `Airflow Companion` 在 `.waiting` 状态立即取消重试的死循环，`Info.plist` 补齐 `NSLocalNetworkUsageDescription` 并添加临时自签名与 `/tmp/airflow-companion.log` 诊断日志

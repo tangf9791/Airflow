@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import os
 import plistlib
@@ -49,7 +50,7 @@ from link_protocol import normalize_point
 from netutil import is_lan_ipv4, local_ip
 from settings_dialog import SettingsDialog
 
-APP_VERSION = "2.10.1"
+APP_VERSION = "2.11.0"
 LOG_FILE = Path(tempfile.gettempdir()) / "Airflow.log"
 _MAX_LOG_BYTES = 2 * 1024 * 1024
 
@@ -59,12 +60,17 @@ VK_F3 = 0x72
 VK_F4 = 0x73
 VK_F5 = 0x74
 VK_TAB = 0x09
+VK_LEFT = 0x25
+VK_RIGHT = 0x27
 VK_SHIFT = 0x10
 VK_CONTROL = 0x11
 VK_MENU = 0x12
+VK_LMENU = 0xA4
+VK_RMENU = 0xA5
 VK_LWIN = 0x5B
 VK_RWIN = 0x5C
 IDC_ARROW = 32512
+SPI_SETCURSORS = 0x0057
 
 
 def log(msg: str) -> None:
@@ -467,6 +473,8 @@ shell32.ShellExecuteW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCW
 shell32.ShellExecuteW.restype = ctypes.c_void_p
 user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
 user32.GetCursorPos.restype = wintypes.BOOL
+user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+user32.SetCursorPos.restype = wintypes.BOOL
 user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
 user32.ClientToScreen.restype = wintypes.BOOL
 user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
@@ -475,6 +483,21 @@ user32.SetCursor.argtypes = [ctypes.c_void_p]
 user32.SetCursor.restype = ctypes.c_void_p
 user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
 user32.LoadCursorW.restype = ctypes.c_void_p
+user32.CreateCursor.argtypes = [
+    wintypes.HINSTANCE, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ctypes.c_void_p, ctypes.c_void_p,
+]
+user32.CreateCursor.restype = ctypes.c_void_p
+user32.CopyIcon.argtypes = [ctypes.c_void_p]
+user32.CopyIcon.restype = ctypes.c_void_p
+user32.DestroyCursor.argtypes = [ctypes.c_void_p]
+user32.DestroyCursor.restype = wintypes.BOOL
+user32.SetSystemCursor.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+user32.SetSystemCursor.restype = wintypes.BOOL
+user32.SystemParametersInfoW.argtypes = [
+    wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT,
+]
+user32.SystemParametersInfoW.restype = wintypes.BOOL
 if hasattr(user32, "GetWindowLongPtrW"):
     user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
     user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
@@ -488,6 +511,56 @@ else:
 
 
 _ARROW_CURSOR = user32.LoadCursorW(None, IDC_ARROW)
+
+_SYSTEM_CURSOR_IDS = (
+    32512,  # OCR_NORMAL
+    32513,  # OCR_IBEAM
+    32514,  # OCR_WAIT
+    32515,  # OCR_CROSS
+    32516,  # OCR_UP
+    32642,  # OCR_SIZENWSE
+    32643,  # OCR_SIZENESW
+    32644,  # OCR_SIZEWE
+    32645,  # OCR_SIZENS
+    32646,  # OCR_SIZEALL
+    32648,  # OCR_NO
+    32649,  # OCR_HAND
+    32650,  # OCR_APPSTARTING
+)
+
+
+class _SystemCursorHider:
+    """接管 Mac 期间用 1x1 透明光标替换系统光标，彻底避免双光标冲突；退出/失焦立即恢复。"""
+
+    def __init__(self) -> None:
+        self._hidden = False
+
+    def hide(self) -> None:
+        if self._hidden:
+            return
+        and_mask = (ctypes.c_ubyte * 1)(0xFF)
+        xor_mask = (ctypes.c_ubyte * 1)(0x00)
+        blank = user32.CreateCursor(None, 0, 0, 1, 1, and_mask, xor_mask)
+        if not blank:
+            return
+        try:
+            for cid in _SYSTEM_CURSOR_IDS:
+                copy = user32.CopyIcon(blank)
+                if copy:
+                    user32.SetSystemCursor(copy, cid)
+            self._hidden = True
+        finally:
+            user32.DestroyCursor(blank)
+
+    def restore(self) -> None:
+        if not self._hidden:
+            return
+        user32.SystemParametersInfoW(SPI_SETCURSORS, 0, None, 0)
+        self._hidden = False
+
+
+_CURSOR_HIDER = _SystemCursorHider()
+atexit.register(_CURSOR_HIDER.restore)
 
 
 def find_windows_of_pid(pid: int) -> list[int]:
@@ -613,13 +686,13 @@ kernel32.GetLastError.restype = wintypes.DWORD
 
 
 class GlobalHotkeyHook:
-    """低层键盘钩子：Airflow 热键与 Mac 控制模式键盘转发。"""
+    """低层键盘钩子：Airflow 热键与 Mac 控制模式分层快捷键路由。"""
 
     def __init__(self, target_hwnd: int, dialog_check=None, settings_callback=None,
                  uxplay_pid_fn=None, restart_callback=None, present_callback=None,
                  lan_callback=None, toggle_capture_callback=None,
                  release_capture_callback=None, capture_active_fn=None,
-                 key_forward_callback=None):
+                 key_forward_callback=None, alt_tab_mode_fn=None):
         self._target_hwnd = target_hwnd
         self._dialog_check = dialog_check or (lambda: False)
         self._settings_callback = settings_callback
@@ -631,6 +704,8 @@ class GlobalHotkeyHook:
         self._release_capture_callback = release_capture_callback
         self._capture_active_fn = capture_active_fn or (lambda: False)
         self._key_forward_callback = key_forward_callback
+        self._alt_tab_mode_fn = alt_tab_mode_fn or (lambda: "windows")
+        self._mac_alt_tab_active = False
         self._handle = None
         self._proc = _LowLevelHookProc(self._callback)
 
@@ -676,17 +751,58 @@ class GlobalHotkeyHook:
                 is_down = w_param in (WM_KEYDOWN, WM_SYSKEYDOWN)
                 has_mod = self._has_modifier()
 
-                # Mac 控制模式下（F4 切换 / Alt+Tab 自动放行 / F1 设置保留）
+                # Mac 控制模式下：系统级切屏快捷键放行给 Windows，其余按设置路由给 Mac
                 if self._capture_active_fn():
+                    ctrl_down = bool(user32.GetAsyncKeyState(VK_CONTROL) & 0x8000)
                     alt_down = bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000)
-                    if is_down and info.vkCode == VK_TAB and alt_down:
+                    win_down = bool(
+                        (user32.GetAsyncKeyState(VK_LWIN) & 0x8000)
+                        or (user32.GetAsyncKeyState(VK_RWIN) & 0x8000)
+                    )
+
+                    # Ctrl+Win+Left/Right (虚拟桌面) & Win+Tab (任务视图) 永远归 Windows 并释放控制
+                    if is_down and win_down and (
+                        (ctrl_down and info.vkCode in (VK_LEFT, VK_RIGHT))
+                        or info.vkCode == VK_TAB
+                    ):
+                        self._mac_alt_tab_active = False
                         if self._release_capture_callback:
                             self._release_capture_callback()
                         return user32.CallNextHookEx(self._handle, n_code, w_param, l_param)
+
+                    # Alt+Tab 按用户配置分流：切 Windows 窗口 或 Mac Cmd+Tab
+                    if info.vkCode == VK_TAB and (alt_down or self._mac_alt_tab_active):
+                        if self._alt_tab_mode_fn() == "mac":
+                            if self._key_forward_callback:
+                                if is_down and not self._mac_alt_tab_active:
+                                    self._mac_alt_tab_active = True
+                                    self._key_forward_callback(VK_LMENU, False, [])
+                                    self._key_forward_callback(VK_LWIN, True, ["cmd"])
+                                mods = ["cmd"]
+                                if user32.GetAsyncKeyState(VK_SHIFT) & 0x8000:
+                                    mods.append("shift")
+                                self._key_forward_callback(VK_TAB, is_down, mods)
+                            return 1
+                        if is_down:
+                            self._mac_alt_tab_active = False
+                            if self._release_capture_callback:
+                                self._release_capture_callback()
+                            return user32.CallNextHookEx(self._handle, n_code, w_param, l_param)
+
+                    if not is_down and info.vkCode in (VK_MENU, VK_LMENU, VK_RMENU) and self._mac_alt_tab_active:
+                        self._mac_alt_tab_active = False
+                        if self._key_forward_callback:
+                            self._key_forward_callback(VK_LWIN, False, [])
+                        return 1
+
                     if is_down and not has_mod and info.vkCode == VK_F4 and self._toggle_capture_callback:
+                        self._mac_alt_tab_active = False
                         self._toggle_capture_callback()
                         return 1
                     if is_down and not has_mod and info.vkCode == VK_F1 and self._settings_callback:
+                        self._mac_alt_tab_active = False
+                        if self._release_capture_callback:
+                            self._release_capture_callback()
                         self._settings_callback()
                         return 1
                     if self._key_forward_callback:
@@ -731,16 +847,20 @@ class GlobalHotkeyHook:
 
 
 class GlobalMouseHook:
-    """低层鼠标钩子：仅在 Mac 控制模式激活且前台为 Airflow 时转发鼠标事件。"""
+    """低层鼠标钩子：方案 A 相对位移锁定转发 + 点击画面自动接管。"""
 
     def __init__(self, target_hwnd: int, dialog_check, capture_active_fn,
-                 uxplay_pid_fn, video_rect_fn, link_server: AirflowLinkServer):
+                 uxplay_pid_fn, video_rect_fn, link_server: AirflowLinkServer,
+                 anchor_fn, click_capture_fn, enter_capture_callback):
         self._target_hwnd = target_hwnd
         self._dialog_check = dialog_check
         self._capture_active_fn = capture_active_fn
         self._uxplay_pid_fn = uxplay_pid_fn
         self._video_rect_fn = video_rect_fn
         self._link = link_server
+        self._anchor_fn = anchor_fn
+        self._click_capture_fn = click_capture_fn
+        self._enter_capture_callback = enter_capture_callback
         self._handle = None
         self._proc = _LowLevelHookProc(self._callback)
 
@@ -755,38 +875,43 @@ class GlobalMouseHook:
         return wpid.value == self._uxplay_pid_fn()
 
     def _callback(self, n_code, w_param, l_param):
-        if n_code == 0 and self._capture_active_fn() and not self._dialog_check():
-            if self._is_foreground_ours():
-                info = ctypes.cast(l_param, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
-                if (info.flags & 0x01) == 0:  # 忽略注入事件
+        if n_code == 0 and not self._dialog_check() and self._is_foreground_ours():
+            info = ctypes.cast(l_param, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
+            if (info.flags & 0x01) == 0:  # 忽略注入事件
+                if self._capture_active_fn():
+                    if w_param == WM_MOUSEMOVE:
+                        ax, ay = self._anchor_fn()
+                        dx = info.pt.x - ax
+                        dy = info.pt.y - ay
+                        if dx or dy:
+                            self._link.send_mouse_delta(dx, dy)
+                        return 1  # 锁定 PC 光标在锚点，绝不撞屏幕边缘
+                    if w_param in (WM_LBUTTONDOWN, WM_LBUTTONUP):
+                        self._link.send_mouse_button_rel("left", w_param == WM_LBUTTONDOWN)
+                        return 1
+                    if w_param in (WM_RBUTTONDOWN, WM_RBUTTONUP):
+                        self._link.send_mouse_button_rel("right", w_param == WM_RBUTTONDOWN)
+                        return 1
+                    if w_param in (WM_MBUTTONDOWN, WM_MBUTTONUP):
+                        self._link.send_mouse_button_rel("middle", w_param == WM_MBUTTONDOWN)
+                        return 1
+                    if w_param == WM_MOUSEWHEEL:
+                        delta = ctypes.c_short((info.mouseData >> 16) & 0xFFFF).value
+                        self._link.send_mouse_scroll(0, int(delta / 3))
+                        return 1
+                    if w_param == WM_MOUSEHWHEEL:
+                        delta = ctypes.c_short((info.mouseData >> 16) & 0xFFFF).value
+                        self._link.send_mouse_scroll(int(delta / 3), 0)
+                        return 1
+                elif w_param == WM_LBUTTONDOWN and self._click_capture_fn():
                     origin = wintypes.POINT(0, 0)
                     user32.ClientToScreen(self._target_hwnd, ctypes.byref(origin))
                     cx = info.pt.x - origin.x
                     cy = info.pt.y - origin.y
                     vx, vy, vw, vh = self._video_rect_fn()
-                    norm = normalize_point(cx, cy, vx, vy, vw, vh)
-                    if norm is not None:
-                        nx, ny = norm
-                        if w_param == WM_MOUSEMOVE:
-                            self._link.send_mouse_move(nx, ny)
-                            return user32.CallNextHookEx(self._handle, n_code, w_param, l_param)
-                        if w_param in (WM_LBUTTONDOWN, WM_LBUTTONUP):
-                            self._link.send_mouse_button("left", w_param == WM_LBUTTONDOWN, nx, ny)
-                            return 1
-                        if w_param in (WM_RBUTTONDOWN, WM_RBUTTONUP):
-                            self._link.send_mouse_button("right", w_param == WM_RBUTTONDOWN, nx, ny)
-                            return 1
-                        if w_param in (WM_MBUTTONDOWN, WM_MBUTTONUP):
-                            self._link.send_mouse_button("middle", w_param == WM_MBUTTONDOWN, nx, ny)
-                            return 1
-                        if w_param == WM_MOUSEWHEEL:
-                            delta = ctypes.c_short((info.mouseData >> 16) & 0xFFFF).value
-                            self._link.send_mouse_scroll(0, int(delta / 4))
-                            return 1
-                        if w_param == WM_MOUSEHWHEEL:
-                            delta = ctypes.c_short((info.mouseData >> 16) & 0xFFFF).value
-                            self._link.send_mouse_scroll(int(delta / 4), 0)
-                            return 1
+                    if normalize_point(cx, cy, vx, vy, vw, vh) is not None:
+                        self._enter_capture_callback()
+                        return 1
         return user32.CallNextHookEx(self._handle, n_code, w_param, l_param)
 
     def install(self) -> bool:
@@ -1052,8 +1177,10 @@ class ReceiverWindow(QWidget):
         self._present_requested = False
         self._lan_requested = False
         self._toggle_capture_requested = False
+        self._enter_capture_requested = False
         self._release_capture_requested = False
         self._mac_input_active = False
+        self._capture_anchor = (0, 0)
         self._link_rtt_ms: float | None = None
         self._last_remote_clip = ""
         self._toast_text = ""
@@ -1326,11 +1453,25 @@ class ReceiverWindow(QWidget):
             return
         self._mac_input_active = active
         log(f"mac capture: {active} ({reason or 'toggle'})")
-        if reason == "F4":
-            self._show_overlay_toast(
-                "Mac 控制已开启（按 F4 / Alt+Tab 释放）" if active else "已释放 Mac 控制",
-                2.5 if active else 2.0,
-            )
+        if active:
+            rect = wintypes.RECT()
+            user32.GetClientRect(int(self.winId()), ctypes.byref(rect))
+            pt = wintypes.POINT(max(1, rect.right // 2), max(1, rect.bottom // 2))
+            user32.ClientToScreen(int(self.winId()), ctypes.byref(pt))
+            self._capture_anchor = (pt.x, pt.y)
+            user32.SetCursorPos(pt.x, pt.y)
+            _CURSOR_HIDER.hide()
+        else:
+            _CURSOR_HIDER.restore()
+
+        if reason in ("F4", "click"):
+            if active:
+                hint = ("F4 / Ctrl+Win+←→"
+                        if self._settings.link_alt_tab_mode == "mac"
+                        else "F4 / Alt+Tab")
+                self._show_overlay_toast(f"Mac 控制已开启（按 {hint} 释放）", 2.5)
+            else:
+                self._show_overlay_toast("已释放 Mac 控制", 2.0)
         else:
             self._update_overlay()
 
@@ -1474,6 +1615,7 @@ class ReceiverWindow(QWidget):
     def open_settings(self) -> None:
         if self._dialog_open:
             return
+        self._set_mac_capture(False, "settings")
         self._dialog_open = True
         try:
             dlg = SettingsDialog(
@@ -1712,7 +1854,11 @@ class ReceiverWindow(QWidget):
     def _check_settings_request(self) -> None:
         if self._release_capture_requested:
             self._release_capture_requested = False
-            self._set_mac_capture(False, "Alt+Tab")
+            self._set_mac_capture(False, "release")
+        if self._enter_capture_requested:
+            self._enter_capture_requested = False
+            self._set_mac_capture(True, "click")
+            return
         if self._toggle_capture_requested:
             self._toggle_capture_requested = False
             self._toggle_mac_capture()
@@ -2104,6 +2250,7 @@ class ReceiverWindow(QWidget):
         if self._cursor_hidden:
             user32.SetCursor(_ARROW_CURSOR)
             self._cursor_hidden = False
+        _CURSOR_HIDER.restore()
         self._overlay.hide()
         if self._chooser is not None:
             self._chooser.hide()
@@ -2181,6 +2328,7 @@ def main() -> int:
         key_forward_callback=lambda vk, down, mods: window._link.send_key(
             vk, down, mods, swap_ctrl_cmd=window._settings.link_swap_ctrl_cmd
         ),
+        alt_tab_mode_fn=lambda: window._settings.link_alt_tab_mode,
         uxplay_pid_fn=ux_pid_fn,
     )
     window._hook.install()
@@ -2191,6 +2339,13 @@ def main() -> int:
         uxplay_pid_fn=ux_pid_fn,
         video_rect_fn=window._video_rect_in_window,
         link_server=window._link,
+        anchor_fn=lambda: window._capture_anchor,
+        click_capture_fn=lambda: (
+            window._settings.link_capture_trigger == "click_and_hotkey"
+            and window._link.is_connected
+            and window._connected
+        ),
+        enter_capture_callback=lambda: setattr(window, "_enter_capture_requested", True),
     )
     window._mouse_hook.install()
 

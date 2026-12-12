@@ -106,6 +106,8 @@ VK_TO_MAC_KEYCODE: dict[int, int] = {
 _CTRL_VKS = (0x11, 0xA2, 0xA3)
 _WIN_VKS = (0x5B, 0x5C)
 
+MODIFIER_MAC_KEYCODES = frozenset({0x36, 0x37, 0x38, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E})
+
 
 def encode_msg(obj: dict) -> bytes:
     """Encode a protocol message as a UTF-8 JSON line."""

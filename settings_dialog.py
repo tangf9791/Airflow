@@ -14,8 +14,9 @@ from PyQt6.QtWidgets import (
 )
 
 from config import (
-    APP_NAME, DISPLAY_MODES, FLIP_MODES, FPS_OPTIONS, PRESENT_MODES,
-    ROTATE_MODES, VIDEO_QUALITIES, VIDEO_SINKS, VIDEO_SIZES, Settings,
+    APP_NAME, DISPLAY_MODES, FLIP_MODES, FPS_OPTIONS, LINK_ALT_TAB_MODES,
+    LINK_TRIGGERS, PRESENT_MODES, ROTATE_MODES, VIDEO_QUALITIES, VIDEO_SINKS,
+    VIDEO_SIZES, Settings,
 )
 
 _DARK_QSS = """
@@ -251,6 +252,22 @@ class SettingsDialog(QDialog):
         self.link_swap_check.setChecked(settings.link_swap_ctrl_cmd)
         self.link_swap_check.setToolTip("勾选后 Windows 的 Ctrl+C / Ctrl+V 会映射为 Mac 的 ⌘C / ⌘V。")
 
+        self.trigger_combo = QComboBox()
+        for label, val in LINK_TRIGGERS:
+            self.trigger_combo.addItem(label, val)
+        self.trigger_combo.setCurrentIndex(
+            max(0, self.trigger_combo.findData(settings.link_capture_trigger))
+        )
+        self.trigger_combo.setToolTip("进入 Mac 键鼠控制的方式；无论哪种方式都随时支持 F4 切换。")
+
+        self.alt_tab_combo = QComboBox()
+        for label, val in LINK_ALT_TAB_MODES:
+            self.alt_tab_combo.addItem(label, val)
+        self.alt_tab_combo.setCurrentIndex(
+            max(0, self.alt_tab_combo.findData(settings.link_alt_tab_mode))
+        )
+        self.alt_tab_combo.setToolTip("控制模式下按 Alt+Tab 的归属；Ctrl+Win+←→ 和 Win+Tab 始终归 Windows。")
+
         self.link_status_label = QLabel(
             link_status or f"伴侣端口：{settings.link_port} · 等待 Mac 伴侣连接（连接后按 F4 接管键鼠）"
         )
@@ -310,6 +327,8 @@ class SettingsDialog(QDialog):
         kform.addRow("", self.link_check)
         kform.addRow("", self.link_clip_check)
         kform.addRow("", self.link_swap_check)
+        kform.addRow("接管触发方式：", self.trigger_combo)
+        kform.addRow("Alt+Tab 归属：", self.alt_tab_combo)
         kform.addRow("", self.link_status_label)
         kform.addRow("", self.lan_check)
         kform.addRow("", lan_row)
@@ -602,6 +621,8 @@ class SettingsDialog(QDialog):
         self.link_check.setChecked(d.link_enabled)
         self.link_clip_check.setChecked(d.link_clipboard)
         self.link_swap_check.setChecked(d.link_swap_ctrl_cmd)
+        self.trigger_combo.setCurrentIndex(max(0, self.trigger_combo.findData(d.link_capture_trigger)))
+        self.alt_tab_combo.setCurrentIndex(max(0, self.alt_tab_combo.findData(d.link_alt_tab_mode)))
         self.kvm_check.setChecked(d.kvm_enabled)
         self.ipv4_check.setChecked(d.force_ipv4)
         self.lan_check.setChecked(d.lan_share)
@@ -642,6 +663,8 @@ class SettingsDialog(QDialog):
         s.link_enabled = self.link_check.isChecked()
         s.link_clipboard = self.link_clip_check.isChecked()
         s.link_swap_ctrl_cmd = self.link_swap_check.isChecked()
+        s.link_capture_trigger = self.trigger_combo.currentData() or "click_and_hotkey"
+        s.link_alt_tab_mode = self.alt_tab_combo.currentData() or "windows"
         s.link_port = self._settings.link_port
         s.link_token = self._settings.link_token
         s.kvm_enabled = self.kvm_check.isChecked()

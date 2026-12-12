@@ -47,6 +47,15 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var lastChangeCount: Int = NSPasteboard.general.changeCount
     private var lastRemoteClipboard: String = ""
 
+    private let eventSource: CGEventSource? = {
+        let src = CGEventSource(stateID: .hidSystemState)
+        src?.localEventsSuppressionInterval = 0.0
+        return src
+    }()
+    private let modifierKeycodes: Set<CGKeyCode> = [
+        0x36, 0x37, 0x38, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E
+    ]
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         try? "".write(toFile: logPath, atomically: true, encoding: .utf8)
         loadConfig()
@@ -147,7 +156,9 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     func menuWillOpen(_ menu: NSMenu) {
         rebuildDisplayMenu()
         let trusted = AXIsProcessTrusted()
-        accessMenuItem.title = trusted ? "辅助功能权限：已授权 ✓" : "辅助功能权限：未授权（点击授权）"
+        accessMenuItem.title = trusted
+            ? "辅助功能权限：已授权 ✓"
+            : "⚠ 辅助功能未生效（若已勾选请点「-」移除再重加）"
         updateDetailText()
     }
 
@@ -161,7 +172,11 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     @objc private func checkAccessibility() {
         let ok = promptAccessibilityIfNeeded(prompt: true)
-        accessMenuItem.title = ok ? "辅助功能权限：已授权 ✓" : "辅助功能权限：请在系统设置中勾选"
+        writeLog("checkAccessibility trusted=\(ok)")
+        if !ok, let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+        updateStatusUI()
     }
 
     @objc private func quitApp() {
@@ -249,12 +264,16 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             let trusted = AXIsProcessTrusted()
-            self.accessMenuItem.title = trusted ? "辅助功能权限：已授权 ✓" : "辅助功能权限：未授权（点击授权）"
+            self.accessMenuItem.title = trusted
+                ? "辅助功能权限：已授权 ✓"
+                : "⚠ 辅助功能未生效（若已勾选请点「-」移除再重加）"
             self.updateDetailText()
             if self.isConnected {
                 let rttText = self.lastRttMs.map { " · \($0)ms" } ?? ""
-                self.statusItem.button?.title = "Airflow ✓"
-                self.statusMenuItem.title = "状态：已连接 Windows\(rttText)"
+                self.statusItem.button?.title = trusted ? "Airflow ✓" : "Airflow ⚠"
+                self.statusMenuItem.title = trusted
+                    ? "状态：已连接 Windows\(rttText)"
+                    : "状态：已连接（⚠ 未获辅助功能权限，点击/键盘无效）"
             } else {
                 self.statusItem.button?.title = "Airflow…"
                 let hostText = self.activeTargetHost.isEmpty ? self.config.host : self.activeTargetHost
@@ -393,15 +412,21 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             if let ts = obj["ts"] {
                 sendJSON(["type": "pong", "ts": ts])
             }
+        case "mouse_delta":
+            let dx = (obj["dx"] as? NSNumber)?.doubleValue ?? 0
+            let dy = (obj["dy"] as? NSNumber)?.doubleValue ?? 0
+            if dx != 0 || dy != 0 {
+                DispatchQueue.main.async { self.injectMouseDelta(dx: dx, dy: dy) }
+            }
         case "mouse_move":
             if let nx = obj["x"] as? Double, let ny = obj["y"] as? Double {
                 DispatchQueue.main.async { self.injectMouseMove(nx: nx, ny: ny) }
             }
         case "mouse_btn":
             if let btn = obj["btn"] as? String,
-               let down = obj["down"] as? Bool,
-               let nx = obj["x"] as? Double,
-               let ny = obj["y"] as? Double {
+               let down = obj["down"] as? Bool {
+                let nx = (obj["x"] as? NSNumber)?.doubleValue
+                let ny = (obj["y"] as? NSNumber)?.doubleValue
                 DispatchQueue.main.async { self.injectMouseButton(btn: btn, down: down, nx: nx, ny: ny) }
             }
         case "mouse_scroll":
@@ -423,6 +448,33 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
     }
 
+    private func currentCursorLocation() -> CGPoint {
+        return CGEvent(source: nil)?.location ?? .zero
+    }
+
+    private func clampToDisplays(_ pt: CGPoint) -> CGPoint {
+        let rects = activeDisplays().map { CGDisplayBounds($0) }
+        for r in rects {
+            if pt.x >= r.minX && pt.x < r.maxX && pt.y >= r.minY && pt.y < r.maxY {
+                return pt
+            }
+        }
+        var bestPt = pt
+        var bestDist = Double.greatestFiniteMagnitude
+        for r in rects {
+            let cx = max(r.minX, min(r.maxX - 1.0, pt.x))
+            let cy = max(r.minY, min(r.maxY - 1.0, pt.y))
+            let dx = Double(pt.x - cx)
+            let dy = Double(pt.y - cy)
+            let d2 = dx * dx + dy * dy
+            if d2 < bestDist {
+                bestDist = d2
+                bestPt = CGPoint(x: cx, y: cy)
+            }
+        }
+        return bestPt
+    }
+
     private func mappedPoint(nx: Double, ny: Double) -> CGPoint {
         let bounds = CGDisplayBounds(targetDisplayID())
         let cx = max(0.0, min(1.0, nx))
@@ -431,6 +483,28 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             x: bounds.origin.x + cx * max(1.0, bounds.size.width - 1.0),
             y: bounds.origin.y + cy * max(1.0, bounds.size.height - 1.0)
         )
+    }
+
+    private func injectMouseDelta(dx: Double, dy: Double) {
+        let cur = currentCursorLocation()
+        let next = clampToDisplays(CGPoint(x: cur.x + dx, y: cur.y + dy))
+        let evType: CGEventType
+        let button: CGMouseButton
+        if leftButtonDown {
+            evType = .leftMouseDragged
+            button = .left
+        } else if rightButtonDown {
+            evType = .rightMouseDragged
+            button = .right
+        } else {
+            evType = .mouseMoved
+            button = .left
+        }
+        if let ev = CGEvent(mouseEventSource: eventSource, mouseType: evType, mouseCursorPosition: next, mouseButton: button) {
+            ev.setIntegerValueField(.mouseEventDeltaX, value: Int64(dx.rounded()))
+            ev.setIntegerValueField(.mouseEventDeltaY, value: Int64(dy.rounded()))
+            ev.post(tap: .cghidEventTap)
+        }
     }
 
     private func injectMouseMove(nx: Double, ny: Double) {
@@ -447,15 +521,18 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             evType = .mouseMoved
             button = .left
         }
-        CGWarpMouseCursorPosition(pt)
-        if let ev = CGEvent(mouseEventSource: nil, mouseType: evType, mouseCursorPosition: pt, mouseButton: button) {
+        if let ev = CGEvent(mouseEventSource: eventSource, mouseType: evType, mouseCursorPosition: pt, mouseButton: button) {
             ev.post(tap: .cghidEventTap)
         }
     }
 
-    private func injectMouseButton(btn: String, down: Bool, nx: Double, ny: Double) {
-        let pt = mappedPoint(nx: nx, ny: ny)
-        CGWarpMouseCursorPosition(pt)
+    private func injectMouseButton(btn: String, down: Bool, nx: Double?, ny: Double?) {
+        let pt: CGPoint
+        if let nx = nx, let ny = ny {
+            pt = mappedPoint(nx: nx, ny: ny)
+        } else {
+            pt = currentCursorLocation()
+        }
 
         let button: CGMouseButton
         let evType: CGEventType
@@ -485,21 +562,24 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             lastClickPoint = pt
         }
 
-        if let ev = CGEvent(mouseEventSource: nil, mouseType: evType, mouseCursorPosition: pt, mouseButton: button) {
+        if let ev = CGEvent(mouseEventSource: eventSource, mouseType: evType, mouseCursorPosition: pt, mouseButton: button) {
             ev.setIntegerValueField(.mouseEventClickState, value: clickCount)
             ev.post(tap: .cghidEventTap)
         }
     }
 
     private func injectScroll(dx: Int32, dy: Int32) {
-        if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
+        if let ev = CGEvent(scrollWheelEvent2Source: eventSource, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
             ev.post(tap: .cghidEventTap)
         }
     }
 
     private func injectKey(code: CGKeyCode, down: Bool, mods: [String]) {
-        guard let ev = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down) else {
+        guard let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: code, keyDown: down) else {
             return
+        }
+        if modifierKeycodes.contains(code) {
+            ev.type = .flagsChanged
         }
         var flags: CGEventFlags = []
         for m in mods {

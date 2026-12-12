@@ -542,3 +542,57 @@ def test_f4_toggle_sets_toast_when_disconnected(monkeypatch):
         win.close()
 
 
+def test_config_trigger_and_alt_tab_validation():
+    s = config.Settings(link_capture_trigger="bogus", link_alt_tab_mode="bogus")
+    config._sanitize(s)
+    assert s.link_capture_trigger == "click_and_hotkey"
+    assert s.link_alt_tab_mode == "windows"
+
+
+def test_airflow_link_relative_delta_coalescing():
+    app = _qapp()
+    srv = airflow_link.AirflowLinkServer()
+    ok, _ = srv.start(port=0, token="112233")
+    assert ok
+
+    cli = socket.create_connection(("127.0.0.1", srv.port), timeout=3.0)
+    try:
+        cli.settimeout(3.0)
+        cli.sendall(link_protocol.encode_msg({
+            "type": "hello", "version": 1, "token": "112233", "deviceName": "Mac",
+        }))
+        f = cli.makefile("rb")
+        assert link_protocol.decode_msg(f.readline())["type"] == "welcome"
+        deadline = time.monotonic() + 2.0
+        while not srv.is_connected and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.02)
+
+        srv._last_delta_flush = time.monotonic()  # force coalescing window
+        srv.send_mouse_delta(3, -2)
+        srv.send_mouse_delta(7, 5)
+        srv.send_mouse_button_rel("left", True)
+
+        m1 = link_protocol.decode_msg(f.readline())
+        m2 = link_protocol.decode_msg(f.readline())
+        assert m1 == {"type": "mouse_delta", "dx": 10, "dy": 3}
+        assert m2 == {"type": "mouse_btn", "btn": "left", "down": True}
+    finally:
+        cli.close()
+        srv.stop()
+
+
+def test_swift_and_setup_script_v2110_guards(monkeypatch):
+    monkeypatch.setattr(kvm, "local_ip", lambda: "192.168.10.40")
+    sh = lanshare.build_companion_script(share_port=8123, link_port=24810, link_token="999999")
+    assert sh is not None
+    assert "tccutil reset Accessibility com.airflow.companion" in sh
+
+    swift = kvm.mac_asset_text("AirflowCompanion.swift")
+    assert swift is not None
+    assert "CGWarpMouseCursorPosition" not in swift
+    assert "localEventsSuppressionInterval = 0.0" in swift
+    assert "mouse_delta" in swift
+
+
+

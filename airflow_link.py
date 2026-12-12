@@ -37,6 +37,10 @@ class AirflowLinkServer(QObject):
         self._peer_label: str = ""
         self._connected: bool = False
         self._last_move_ts: float = 0.0
+        self._delta_lock = threading.Lock()
+        self._pending_dx: int = 0
+        self._pending_dy: int = 0
+        self._last_delta_flush: float = 0.0
         self._last_remote_clip: str = ""
         self._last_sent_clip: str = ""
 
@@ -124,6 +128,28 @@ class AirflowLinkServer(QObject):
             return
         self._out_q.put(encode_msg(payload))
 
+    def _flush_delta(self) -> None:
+        with self._delta_lock:
+            dx, dy = self._pending_dx, self._pending_dy
+            self._pending_dx = 0
+            self._pending_dy = 0
+            if dx == 0 and dy == 0:
+                return
+            self._last_delta_flush = time.monotonic()
+        self._enqueue({"type": "mouse_delta", "dx": dx, "dy": dy})
+
+    def send_mouse_delta(self, dx: int, dy: int) -> None:
+        if not self._connected or (dx == 0 and dy == 0):
+            return
+        flush_now = False
+        with self._delta_lock:
+            self._pending_dx += int(dx)
+            self._pending_dy += int(dy)
+            if time.monotonic() - self._last_delta_flush >= 0.004:
+                flush_now = True
+        if flush_now:
+            self._flush_delta()
+
     def send_mouse_move(self, nx: float, ny: float) -> None:
         if not self._connected:
             return
@@ -132,6 +158,14 @@ class AirflowLinkServer(QObject):
             return
         self._last_move_ts = now
         self._enqueue({"type": "mouse_move", "x": round(nx, 5), "y": round(ny, 5)})
+
+    def send_mouse_button_rel(self, button: str, down: bool) -> None:
+        self._flush_delta()
+        self._enqueue({
+            "type": "mouse_btn",
+            "btn": button,
+            "down": down,
+        })
 
     def send_mouse_button(self, button: str, down: bool, nx: float, ny: float) -> None:
         self._enqueue({
@@ -145,12 +179,14 @@ class AirflowLinkServer(QObject):
     def send_mouse_scroll(self, dx: int, dy: int) -> None:
         if dx == 0 and dy == 0:
             return
+        self._flush_delta()
         self._enqueue({"type": "mouse_scroll", "dx": int(dx), "dy": int(dy)})
 
     def send_key(self, vk: int, down: bool, mods: list[str], swap_ctrl_cmd: bool = False) -> None:
         code = map_vk_to_mac(vk, swap_ctrl_cmd=swap_ctrl_cmd)
         if code is None:
             return
+        self._flush_delta()
         mapped_mods = list(mods)
         if swap_ctrl_cmd:
             swapped: list[str] = []
@@ -179,9 +215,12 @@ class AirflowLinkServer(QObject):
 
     def _sender_loop(self) -> None:
         while not self._stop_event.is_set():
+            timeout = 0.004 if self._connected else 0.5
             try:
-                raw = self._out_q.get(timeout=0.5)
+                raw = self._out_q.get(timeout=timeout)
             except queue.Empty:
+                if self._connected:
+                    self._flush_delta()
                 continue
             if raw is None or self._stop_event.is_set():
                 break
@@ -200,6 +239,9 @@ class AirflowLinkServer(QObject):
                 self._enqueue({"type": "ping", "ts": time.monotonic()})
 
     def _drop_client(self, sock: socket.socket) -> None:
+        with self._delta_lock:
+            self._pending_dx = 0
+            self._pending_dy = 0
         with self._lock:
             if self._client_sock is sock:
                 self._client_sock = None

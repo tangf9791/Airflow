@@ -64,6 +64,14 @@ VIDEO_SINKS = [
     ("D3D11（低延迟）", "d3d11videosink"),
     ("D3D12", "d3d12videosink"),
 ]
+LINK_TRIGGERS = [
+    ("点击画面自动接管 + F4 切换（推荐）", "click_and_hotkey"),
+    ("仅按 F4 快捷键切换", "hotkey"),
+]
+LINK_ALT_TAB_MODES = [
+    ("切回 Windows 窗口（自动释放）", "windows"),
+    ("切换 Mac 应用（⌘+Tab，按 F4 / Ctrl+Win+←→ 返回）", "mac"),
+]
 _VALID = {
     "video_size": {v for _, v in VIDEO_SIZES},
     "video_quality": {v for _, v in VIDEO_QUALITIES},
@@ -73,6 +81,8 @@ _VALID = {
     "ipad_mode": {v for _, v in PRESENT_MODES},
     "mac_mode": {v for _, v in PRESENT_MODES},
     "video_sink": {v for _, v in VIDEO_SINKS},
+    "link_capture_trigger": {v for _, v in LINK_TRIGGERS},
+    "link_alt_tab_mode": {v for _, v in LINK_ALT_TAB_MODES},
 }
 
 
@@ -115,6 +125,8 @@ class Settings:
     link_token: str = ""               # 配对口令（空=自动生成 6 位数字）
     link_swap_ctrl_cmd: bool = False   # 互换 Windows Ctrl 与 Mac Command
     link_clipboard: bool = True        # 启用双向剪贴板同步
+    link_capture_trigger: str = "click_and_hotkey"  # click_and_hotkey | hotkey
+    link_alt_tab_mode: str = "windows"              # windows | mac
     kvm_enabled: bool = False          # 随程序启动 Deskflow 键盘共享（旧版兼容）
     lan_share: bool = False            # 局域网分享 Mac 客户端下载页
     deskflow_path: str = ""            # Deskflow 可执行文件路径（空=自动检测/内置）

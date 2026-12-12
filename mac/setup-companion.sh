@@ -56,7 +56,7 @@ cat > "$PLIST_PATH" <<EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>2.10.1</string>
+  <string>2.11.0</string>
   <key>LSUIElement</key>
   <true/>
   <key>NSLocalNetworkUsageDescription</key>
@@ -77,6 +77,7 @@ EOF
 pkill -x AirflowCompanion >/dev/null 2>&1 || true
 xattr -dr com.apple.quarantine "$APP_DIR" >/dev/null 2>&1 || true
 codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+tccutil reset Accessibility com.airflow.companion >/dev/null 2>&1 || true
 open "$APP_DIR"
 
 say "安装完成！右上角菜单栏已出现 Airflow 图标。"
