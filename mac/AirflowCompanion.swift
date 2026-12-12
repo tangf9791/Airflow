@@ -17,7 +17,7 @@ enum DisplayChoice: Equatable {
     case specific(CGDirectDisplayID)
 }
 
-final class AirflowCompanionApp: NSObject, NSApplicationDelegate {
+final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var statusMenuItem: NSMenuItem!
     private var displayMenu: NSMenu!
@@ -80,6 +80,7 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate {
         }
     }
 
+    @discardableResult
     private func promptAccessibilityIfNeeded(prompt: Bool) -> Bool {
         let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         let opts = [key: prompt] as CFDictionary
@@ -91,6 +92,7 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate {
         statusItem.button?.title = "Airflow"
 
         let menu = NSMenu()
+        menu.delegate = self
         statusMenuItem = NSMenuItem(title: "状态：等待连接 Windows…", action: nil, keyEquivalent: "")
         statusMenuItem.isEnabled = false
         menu.addItem(statusMenuItem)
@@ -111,6 +113,12 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate {
         menu.addItem(quitItem)
 
         statusItem.menu = menu
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        rebuildDisplayMenu()
+        let trusted = AXIsProcessTrusted()
+        accessMenuItem.title = trusted ? "辅助功能权限：已授权 ✓" : "辅助功能权限：未授权（点击授权）"
     }
 
     @objc private func checkAccessibility() {
@@ -226,14 +234,19 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate {
         let conn = NWConnection(host: NWEndpoint.Host(targetHost), port: nwPort, using: params)
         connection = conn
 
-        conn.stateUpdateHandler = { [weak self] state in
-            guard let self = self else { return }
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            guard let self = self, let conn = conn, self.connection === conn else { return }
             switch state {
             case .ready:
                 self.isConnected = true
                 self.sendHello()
                 self.updateStatusUI()
                 self.receiveLoop(conn)
+            case .waiting(_):
+                self.isConnected = false
+                conn.cancel()
+                self.updateStatusUI()
+                self.scheduleReconnect()
             case .failed(_), .cancelled:
                 self.isConnected = false
                 self.updateStatusUI()
@@ -275,8 +288,8 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate {
     }
 
     private func receiveLoop(_ conn: NWConnection) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
-            guard let self = self else { return }
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self, weak conn] data, _, isComplete, error in
+            guard let self = self, let conn = conn, self.connection === conn else { return }
             if let data = data, !data.isEmpty {
                 self.recvBuffer.append(data)
                 while let nl = self.recvBuffer.firstIndex(of: 0x0A) {
