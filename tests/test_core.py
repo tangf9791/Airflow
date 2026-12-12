@@ -15,14 +15,22 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import socket  # noqa: E402
+import time  # noqa: E402
+
 import pytest  # noqa: E402
 from PyQt6.QtWidgets import QApplication  # noqa: E402
 
+import airflow_link  # noqa: E402
 import config  # noqa: E402
+import kvm  # noqa: E402
+import lanshare  # noqa: E402
+import link_protocol  # noqa: E402
 import main as airflow_main  # noqa: E402
 import netopt  # noqa: E402
 import netutil  # noqa: E402
 from settings_dialog import SettingsDialog  # noqa: E402
+from tools import stream_stats  # noqa: E402
 
 
 _APP: QApplication | None = None
@@ -348,4 +356,171 @@ def test_log_rotation(tmp_path, monkeypatch):
     assert old_path.is_file()
     assert log_path.is_file()
     assert "rotated check" in log_path.read_text(encoding="utf-8")
+
+
+_SAMPLE_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+\t<key>encoderCurrentFPS</key>
+\t<integer>60</integer>
+\t<key>sentFramesAvg</key>
+\t<integer>58</integer>
+\t<key>submitSurfaceFPS</key>
+\t<integer>54</integer>
+\t<key>rttAvg</key>
+\t<integer>22</integer>
+\t<key>lossAvg</key>
+\t<real>0.0011647345</real>
+\t<key>txUsageAvg</key>
+\t<real>1345389.0</real>
+\t<key>txCapacityAvg</key>
+\t<real>22767792.0</real>
+\t<key>encoderDropFPS</key>
+\t<integer>0</integer>
+</dict>
+</plist>"""
+
+
+def test_parse_fps_plist_and_chunked_uxplay_output(monkeypatch):
+    parsed = airflow_main._parse_fps_plist(_SAMPLE_PLIST)
+    assert parsed is not None
+    assert parsed["encoder_fps"] == 60.0
+    assert parsed["sent_fps"] == 58.0
+    assert parsed["rtt_ms"] == 22
+    assert parsed["tx_mbps"] == pytest.approx(10.763112, rel=1e-3)
+
+    _qapp()
+    logged: list[str] = []
+    monkeypatch.setattr(airflow_main, "log", lambda msg: logged.append(msg))
+    monkeypatch.setattr(airflow_main, "save_settings", lambda _s: None)
+
+    s = config.Settings(connect_sound=False, tray_enabled=False, status_overlay=False, link_enabled=False)
+    win = airflow_main.ReceiverWindow(s, no_uxplay=True)
+    try:
+        class FakeProc:
+            def __init__(self, text: str):
+                self._data = text.encode("utf-8")
+
+            def readAllStandardOutput(self):
+                return self._data
+
+        half = len(_SAMPLE_PLIST) // 2
+        win._on_uxplay_output(FakeProc(_SAMPLE_PLIST[:half]))
+        win._on_uxplay_output(FakeProc(_SAMPLE_PLIST[half:]))
+        assert win._live_fps == 58.0
+        assert win._live_rtt_ms == 22
+        assert any("telemetry: sent=58/60fps rtt=22ms" in m for m in logged)
+        assert not any("<?xml" in m or "<plist" in m for m in logged)
+    finally:
+        win._shutting_down = True
+        win._link.stop()
+        win._overlay.close()
+        win.close()
+
+
+def test_link_protocol_mapping_and_normalize():
+    # A -> 0x00, C -> 0x08
+    assert link_protocol.map_vk_to_mac(0x41) == 0x00
+    assert link_protocol.map_vk_to_mac(0x43) == 0x08
+    # Ctrl -> Control (0x3B), Win -> Command (0x37)
+    assert link_protocol.map_vk_to_mac(0x11, swap_ctrl_cmd=False) == 0x3B
+    assert link_protocol.map_vk_to_mac(0x5B, swap_ctrl_cmd=False) == 0x37
+    # Swapped
+    assert link_protocol.map_vk_to_mac(0x11, swap_ctrl_cmd=True) == 0x37
+    assert link_protocol.map_vk_to_mac(0x5B, swap_ctrl_cmd=True) == 0x3B
+
+    assert link_protocol.normalize_point(320, 180, 320, 180, 1920, 1080) == (0.0, 0.0)
+    pt = link_protocol.normalize_point(1280, 720, 320, 180, 1920, 1080)
+    assert pt == pytest.approx((0.5, 0.5))
+    assert link_protocol.normalize_point(100, 100, 320, 180, 1920, 1080) is None
+
+
+def test_airflow_link_server_roundtrip():
+    app = _qapp()
+    srv = airflow_link.AirflowLinkServer()
+    connected_events: list[tuple[bool, str]] = []
+    clips: list[str] = []
+    rtts: list[float] = []
+    srv.connected_changed.connect(lambda c, p: connected_events.append((c, p)))
+    srv.clipboard_received.connect(lambda t: clips.append(t))
+    srv.rtt_updated.connect(lambda r: rtts.append(r))
+
+    ok, _ = srv.start(port=0, token="123456")
+    assert ok and srv.port > 0
+
+    cli = socket.create_connection(("127.0.0.1", srv.port), timeout=3.0)
+    try:
+        cli.settimeout(3.0)
+        cli.sendall(link_protocol.encode_msg({
+            "type": "hello",
+            "version": 1,
+            "token": "123456",
+            "deviceName": "TestMac",
+        }))
+        welcome_line = cli.makefile("rb").readline()
+        welcome = link_protocol.decode_msg(welcome_line)
+        assert welcome is not None and welcome["type"] == "welcome"
+
+        deadline = time.monotonic() + 2.0
+        while not srv.is_connected and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.02)
+        assert srv.is_connected is True
+
+        srv._last_move_ts = 0.0
+        srv.send_mouse_move(0.25, 0.75)
+        srv.send_mouse_button("left", True, 0.25, 0.75)
+        srv.send_mouse_scroll(0, -40)
+        srv.send_key(0x43, True, ["ctrl"], swap_ctrl_cmd=True)
+        srv.send_clipboard("from-win")
+
+        received: list[dict] = []
+        f = cli.makefile("rb")
+        while len(received) < 5:
+            msg = link_protocol.decode_msg(f.readline())
+            if msg:
+                received.append(msg)
+        types = [m["type"] for m in received]
+        assert types == ["mouse_move", "mouse_btn", "mouse_scroll", "key", "clipboard"]
+        assert received[3]["code"] == 0x08 and received[3]["mods"] == ["cmd"]
+        assert received[4]["text"] == "from-win"
+
+        # Mac -> Win clipboard + ping/pong RTT
+        cli.sendall(link_protocol.encode_msg({"type": "clipboard", "text": "from-mac"}))
+        cli.sendall(link_protocol.encode_msg({"type": "pong", "ts": time.monotonic() - 0.005}))
+        deadline = time.monotonic() + 2.0
+        while (not clips or not rtts) and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.02)
+        assert clips == ["from-mac"]
+        assert len(rtts) >= 1 and rtts[0] >= 0.0
+    finally:
+        cli.close()
+        srv.stop()
+
+
+def test_companion_script_and_stream_stats(monkeypatch):
+    monkeypatch.setattr(kvm, "local_ip", lambda: "192.168.10.40")
+    sh = lanshare.build_companion_script(share_port=8123, link_port=24810, link_token="654321")
+    assert sh is not None
+    assert 'PC_IP="192.168.10.40"' in sh
+    assert 'SHARE_PORT="8123"' in sh
+    assert 'LINK_PORT="24810"' in sh
+    assert 'LINK_TOKEN="654321"' in sh
+    assert "__AIRFLOW_SHARE_PORT__" not in sh
+    assert "__AIRFLOW_LINK_PORT__" not in sh
+    assert "__AIRFLOW_LINK_TOKEN__" not in sh
+    assert "__AIRFLOW_PC_HOST__" not in sh
+
+    swift_src = kvm.mac_asset_text("AirflowCompanion.swift")
+    assert swift_src is not None and "AirflowCompanionApp" in swift_src
+
+    log_blob = "[2026-12-12 18:02:11] uxplay: " + _SAMPLE_PLIST + "\n[2026-12-12 18:05:00] telemetry: sent=118/120fps rtt=12ms loss=0.000% tx=18.2/190Mbps\n"
+    samples = stream_stats.extract_telemetry_samples(log_blob)
+    assert len(samples) == 2
+    summary = stream_stats.summarize_samples(samples)
+    assert "样本数：2 条" in summary
+    assert "120.0" in summary
+
 

@@ -114,6 +114,20 @@ def _fill_pc_ip(text: str, ip: str | None = None) -> str:
     return out
 
 
+def mac_asset_text(filename: str) -> str | None:
+    """读取 mac/ 目录下的模板文件。"""
+    app_dir = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
+    meipass = Path(getattr(sys, "_MEIPASS", app_dir))
+    for base in (app_dir, meipass, Path.cwd()):
+        p = base / "mac" / filename
+        if p.is_file():
+            try:
+                return p.read_text(encoding="utf-8")
+            except OSError:
+                return None
+    return None
+
+
 def mac_template_path() -> Path | None:
     app_dir = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
     meipass = Path(getattr(sys, "_MEIPASS", app_dir))

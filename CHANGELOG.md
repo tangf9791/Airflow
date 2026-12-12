@@ -1,5 +1,12 @@
 # 更新日志
 
+## v2.10.0
+
+- 新增 **Airflow Mac 伴侣（Airflow Link）**：Mac 端原生 Swift 菜单栏应用（无第三方依赖），Windows 投屏窗口按 **F4** 即可窗口级接管/释放 Mac 鼠标、键盘与滚轮（切窗或 `Alt+Tab` 自动释放），并支持 Windows ↔ Mac 双向剪贴板同步
+- 设置页「Mac 控制」支持一键复制 Mac 伴侣终端编译安装命令（`curl .../companion.sh | bash`）、`Ctrl ↔ ⌘` 键位互换与实时连接延迟显示
+- 修复 `-FPSdata` Apple XML plist 遥测块解析与 `Airflow.log` 刷屏问题（合并为每 30 秒一条摘要并在状态角标显示实测帧率/RTT）
+- 新增离线/实时遥测诊断脚本 `tools/stream_stats.py`，汇总编码帧率、发送帧率、AirPlay RTT 与码率吞吐
+
 ## v2.9.1
 
 - 低延迟视频协商：设置尺寸且帧率 > 30 时向 uxplay 传递 `-s <w>x<h>@<fps>`，并启用 `-nofreeze` 与实时帧率遥测 `-FPSdata`（状态角标显示实测 FPS，日志节流防刷屏）

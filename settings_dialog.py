@@ -65,7 +65,7 @@ class _BgTask(QThread):
 class SettingsDialog(QDialog):
     def __init__(self, settings: Settings, parent=None, *, version: str = "",
                  uxplay_path: str = "", log_file: str = "", lan_url: str = "",
-                 is_streaming: bool = False):
+                 is_streaming: bool = False, link_status: str = ""):
         super().__init__(parent)
         self.setWindowTitle(f"{APP_NAME} · 设置")
         self.setModal(True)
@@ -74,6 +74,7 @@ class SettingsDialog(QDialog):
         self._settings = settings
         self._deskflow_path = settings.deskflow_path
         self._is_streaming = is_streaming
+        self._lan_url = lan_url
         self._closed = False
 
         tabs = QTabWidget(self)
@@ -232,16 +233,63 @@ class SettingsDialog(QDialog):
         dform.addRow("", self.cursor_check)
         dform.addRow("", self.overlay_check)
 
-        # ---------------- 键盘共享 ----------------
+        # ---------------- Mac 控制（伴侣 + 兼容 KVM） ----------------
         kvm_tab = QWidget()
         kform = QFormLayout(kvm_tab)
         kform.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
 
-        self.kvm_check = QCheckBox("启用键盘共享（随本程序启动 Deskflow，退出时关闭）")
+        self.link_check = QCheckBox("启用 Airflow Mac 伴侣服务（窗口级键鼠 + 剪贴板，按 F4 接管/释放）")
+        self.link_check.setChecked(settings.link_enabled)
+        self.link_check.setToolTip(
+            "监听 TCP 24810，配合 Mac 端原生 Airflow Companion 使用：\n"
+            "在投屏窗口按 F4 接管 Mac 键鼠，再按 F4 或切窗立即释放。")
+
+        self.link_clip_check = QCheckBox("开启 Windows ↔ Mac 双向剪贴板同步")
+        self.link_clip_check.setChecked(settings.link_clipboard)
+
+        self.link_swap_check = QCheckBox("互换 Ctrl 与 Command（⌘）键")
+        self.link_swap_check.setChecked(settings.link_swap_ctrl_cmd)
+        self.link_swap_check.setToolTip("勾选后 Windows 的 Ctrl+C / Ctrl+V 会映射为 Mac 的 ⌘C / ⌘V。")
+
+        self.link_status_label = QLabel(
+            link_status or f"伴侣端口：{settings.link_port} · 等待 Mac 伴侣连接（连接后按 F4 接管键鼠）"
+        )
+        self.link_status_label.setStyleSheet("color:#7dd3fc; font-size:12px;")
+        self.link_status_label.setWordWrap(True)
+
+        companion_cmd_btn = QPushButton("复制 Mac 伴侣安装命令")
+        companion_cmd_btn.setToolTip("复制一行 curl 命令，在 Mac 终端运行即可自动编译安装 Airflow Companion。")
+        companion_cmd_btn.clicked.connect(self._copy_companion_cmd)
+
+        self.lan_check = QCheckBox("局域网分享（提供 Mac 伴侣一键安装命令与下载页）")
+        self.lan_check.setChecked(settings.lan_share)
+        self.lan_check.setEnabled(settings.link_enabled or settings.kvm_enabled)
+        self.lan_check.setToolTip(
+            "启用后本机提供只读局域网页面（默认 8123 端口），\n"
+            "Mac 终端或浏览器可直接拉取安装脚本。")
+
+        def _sync_lan_enabled() -> None:
+            self.lan_check.setEnabled(self.link_check.isChecked() or self.kvm_check.isChecked())
+
+        self.lan_url = QLabel(lan_url or "勾选「局域网分享」并保存后，主界面会显示网址，按 F3 可复制")
+        self.lan_url.setStyleSheet("color:#7dd3fc; font-size:12px;")
+        self.lan_url.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.lan_url.setWordWrap(True)
+
+        lan_row = QHBoxLayout()
+        copy_btn = QPushButton("复制网址")
+        copy_btn.clicked.connect(self._copy_lan_url)
+        lan_row.addWidget(self.lan_url, 1)
+        lan_row.addWidget(companion_cmd_btn)
+        lan_row.addWidget(copy_btn)
+
+        legacy_sep = QLabel("──── 旧版兼容：Deskflow KVM（可选） ────")
+        legacy_sep.setStyleSheet("color:#777; font-size:11px; margin-top:6px;")
+
+        self.kvm_check = QCheckBox("启用 Deskflow 键盘共享（随本程序启动，退出时关闭）")
         self.kvm_check.setChecked(settings.kvm_enabled)
-        self.kvm_check.setToolTip(
-            "Deskflow 是开源 KVM：用一套键盘鼠标控制多台电脑。\n"
-            "启用后本程序会自动启动它，退出时一并关闭。")
+        self.link_check.toggled.connect(lambda _v: _sync_lan_enabled())
+        self.kvm_check.toggled.connect(lambda _v: _sync_lan_enabled())
 
         self.kvm_status = QLabel(self._deskflow_status(settings))
         self.kvm_status.setWordWrap(True)
@@ -252,48 +300,23 @@ class SettingsDialog(QDialog):
         open_btn.clicked.connect(self._open_deskflow)
         reextract_btn = QPushButton("重新解压内置版")
         reextract_btn.clicked.connect(self._reextract_deskflow)
-        mac_btn = QPushButton("生成 Mac 端一键脚本")
-        mac_btn.setToolTip("生成一个 .command 脚本：拷到 Mac 上双击即可自动安装并连接本机。")
+        mac_btn = QPushButton("生成旧版 .command 脚本")
         mac_btn.clicked.connect(self._generate_mac_client)
         kvm_btn_row.addWidget(open_btn)
         kvm_btn_row.addWidget(reextract_btn)
         kvm_btn_row.addWidget(mac_btn)
         kvm_btn_row.addStretch(1)
 
-        kvm_help = QLabel(
-            "使用步骤：\n"
-            "1. 点「打开 Deskflow 界面」，本机模式选 Server，把 Mac 添加为一台屏幕（放在本机右侧）；\n"
-            "2. Mac 上安装 Deskflow 客户端，填写本机局域网 IP、端口 24800，连接；\n"
-            "3. 之后把鼠标移到屏幕右边缘，键盘/鼠标就切换到了 Mac；按 Scroll Lock 可锁定在当前电脑。\n\n"
-            "注意：Mac 端首次使用需在「系统设置 → 隐私与安全性 → 辅助功能」里勾选 Deskflow。")
-        kvm_help.setWordWrap(True)
-        kvm_help.setStyleSheet("color:#bbb; font-size:12px;")
-
-        self.lan_check = QCheckBox("局域网分享（Mac 用浏览器打开网址即可下载客户端）")
-        self.lan_check.setChecked(settings.lan_share)
-        self.lan_check.setEnabled(settings.kvm_enabled)
-        self.lan_check.setToolTip(
-            "仅在启用「键盘共享」时可用：本机会提供一个只读下载页，\n"
-            "Mac 浏览器打开网址即可下载客户端脚本。")
-        self.kvm_check.toggled.connect(self.lan_check.setEnabled)
-
-        self.lan_url = QLabel(lan_url or "启用键盘共享后生效：主界面会显示下载网址，按 F3 可复制")
-        self.lan_url.setStyleSheet("color:#7dd3fc; font-size:12px;")
-        self.lan_url.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.lan_url.setWordWrap(True)
-
-        lan_row = QHBoxLayout()
-        copy_btn = QPushButton("复制链接")
-        copy_btn.clicked.connect(self._copy_lan_url)
-        lan_row.addWidget(self.lan_url, 1)
-        lan_row.addWidget(copy_btn)
-
+        kform.addRow("", self.link_check)
+        kform.addRow("", self.link_clip_check)
+        kform.addRow("", self.link_swap_check)
+        kform.addRow("", self.link_status_label)
+        kform.addRow("", self.lan_check)
+        kform.addRow("", lan_row)
+        kform.addRow("", legacy_sep)
         kform.addRow("", self.kvm_check)
         kform.addRow("", self.kvm_status)
         kform.addRow("", kvm_btn_row)
-        kform.addRow("", kvm_help)
-        kform.addRow("", self.lan_check)
-        kform.addRow("", lan_row)
 
         # ---------------- 常规 ----------------
         general_tab = QWidget()
@@ -370,7 +393,7 @@ class SettingsDialog(QDialog):
 
         tabs.addTab(video_tab, "视频")
         tabs.addTab(display_tab, "显示")
-        tabs.addTab(kvm_tab, "键盘共享")
+        tabs.addTab(kvm_tab, "Mac 控制")
         tabs.addTab(general_tab, "常规")
 
         # ---------------- 按钮 ----------------
@@ -510,8 +533,21 @@ class SettingsDialog(QDialog):
         else:
             QMessageBox.information(
                 self, "局域网分享",
-                "开启并「保存并应用」后，地址会显示在这里；\n"
+                "勾选「局域网分享」并「保存并应用」后，地址会显示在这里；\n"
                 "也可以从主界面等待页或托盘菜单查看。")
+
+    def _copy_companion_cmd(self) -> None:
+        url = self.lan_url.text().strip()
+        if url.startswith("http"):
+            cmd = f"curl -fsSL {url.rstrip('/')}/companion.sh | bash"
+            QApplication.clipboard().setText(cmd)
+            QMessageBox.information(
+                self, "已复制安装命令",
+                f"已复制到剪贴板：\n{cmd}\n\n在 Mac「终端」粘贴回车即可编译安装 Airflow Companion。")
+        else:
+            QMessageBox.information(
+                self, "局域网分享未开启",
+                "请先勾选「启用 Airflow Mac 伴侣服务」与「局域网分享」，并点「保存并应用」。")
 
     def _generate_mac_client(self) -> None:
         from PyQt6.QtCore import QStandardPaths
@@ -563,6 +599,9 @@ class SettingsDialog(QDialog):
         self.tray_check.setChecked(d.tray_enabled)
         self.minimize_check.setChecked(d.minimize_to_tray)
         self.sound_check.setChecked(d.connect_sound)
+        self.link_check.setChecked(d.link_enabled)
+        self.link_clip_check.setChecked(d.link_clipboard)
+        self.link_swap_check.setChecked(d.link_swap_ctrl_cmd)
         self.kvm_check.setChecked(d.kvm_enabled)
         self.ipv4_check.setChecked(d.force_ipv4)
         self.lan_check.setChecked(d.lan_share)
@@ -600,6 +639,11 @@ class SettingsDialog(QDialog):
         s.tray_enabled = self.tray_check.isChecked()
         s.minimize_to_tray = self.minimize_check.isChecked()
         s.connect_sound = self.sound_check.isChecked()
+        s.link_enabled = self.link_check.isChecked()
+        s.link_clipboard = self.link_clip_check.isChecked()
+        s.link_swap_ctrl_cmd = self.link_swap_check.isChecked()
+        s.link_port = self._settings.link_port
+        s.link_token = self._settings.link_token
         s.kvm_enabled = self.kvm_check.isChecked()
         s.deskflow_path = self._deskflow_path
         s.lan_share = self.lan_check.isChecked()

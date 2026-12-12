@@ -1,0 +1,457 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+import Network
+
+struct CompanionConfig: Codable {
+    var host: String
+    var backupHost: String?
+    var port: UInt16
+    var token: String
+}
+
+enum DisplayChoice: Equatable {
+    case auto
+    case main
+    case specific(CGDirectDisplayID)
+}
+
+final class AirflowCompanionApp: NSObject, NSApplicationDelegate {
+    private var statusItem: NSStatusItem!
+    private var statusMenuItem: NSMenuItem!
+    private var displayMenu: NSMenu!
+    private var accessMenuItem: NSMenuItem!
+
+    private var config = CompanionConfig(host: "127.0.0.1", backupHost: nil, port: 24810, token: "")
+    private var connection: NWConnection?
+    private let netQueue = DispatchQueue(label: "com.airflow.companion.net")
+    private var recvBuffer = Data()
+    private var useBackupHost = false
+    private var reconnectWork: DispatchWorkItem?
+    private var isConnected = false
+    private var lastRttMs: Int?
+
+    private var displayChoice: DisplayChoice = .auto
+    private var leftButtonDown = false
+    private var rightButtonDown = false
+    private var lastClickTime: TimeInterval = 0
+    private var lastClickPoint: CGPoint = .zero
+    private var clickCount: Int64 = 1
+
+    private var pasteboardTimer: Timer?
+    private var lastChangeCount: Int = NSPasteboard.general.changeCount
+    private var lastRemoteClipboard: String = ""
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        loadConfig()
+        parseCliArgs()
+        setupStatusBar()
+        promptAccessibilityIfNeeded(prompt: true)
+        startClipboardWatcher()
+        connectNext()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        pasteboardTimer?.invalidate()
+        connection?.cancel()
+    }
+
+    private func loadConfig() {
+        let url = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/airflow-companion.json")
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(CompanionConfig.self, from: data) else {
+            return
+        }
+        config = decoded
+    }
+
+    private func parseCliArgs() {
+        let args = CommandLine.arguments
+        for i in 0..<args.count {
+            if args[i] == "--host", i + 1 < args.count {
+                config.host = args[i + 1]
+            } else if args[i] == "--port", i + 1 < args.count, let p = UInt16(args[i + 1]) {
+                config.port = p
+            } else if args[i] == "--token", i + 1 < args.count {
+                config.token = args[i + 1]
+            }
+        }
+    }
+
+    private func promptAccessibilityIfNeeded(prompt: Bool) -> Bool {
+        let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        let opts = [key: prompt] as CFDictionary
+        return AXIsProcessTrustedWithOptions(opts)
+    }
+
+    private func setupStatusBar() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.button?.title = "Airflow"
+
+        let menu = NSMenu()
+        statusMenuItem = NSMenuItem(title: "状态：等待连接 Windows…", action: nil, keyEquivalent: "")
+        statusMenuItem.isEnabled = false
+        menu.addItem(statusMenuItem)
+
+        let displayRoot = NSMenuItem(title: "目标显示器", action: nil, keyEquivalent: "")
+        displayMenu = NSMenu()
+        displayRoot.submenu = displayMenu
+        menu.addItem(displayRoot)
+        rebuildDisplayMenu()
+
+        accessMenuItem = NSMenuItem(title: "检查辅助功能权限", action: #selector(checkAccessibility), keyEquivalent: "")
+        accessMenuItem.target = self
+        menu.addItem(accessMenuItem)
+
+        menu.addItem(NSMenuItem.separator())
+        let quitItem = NSMenuItem(title: "退出 Airflow 伴侣", action: #selector(quitApp), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        statusItem.menu = menu
+    }
+
+    @objc private func checkAccessibility() {
+        let ok = promptAccessibilityIfNeeded(prompt: true)
+        accessMenuItem.title = ok ? "辅助功能权限：已授权 ✓" : "辅助功能权限：请在系统设置中勾选"
+    }
+
+    @objc private func quitApp() {
+        NSApplication.shared.terminate(nil)
+    }
+
+    private func activeDisplays() -> [CGDirectDisplayID] {
+        var count: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &count)
+        guard count > 0 else { return [CGMainDisplayID()] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        CGGetActiveDisplayList(count, &ids, &count)
+        return Array(ids.prefix(Int(count)))
+    }
+
+    private func targetDisplayID() -> CGDirectDisplayID {
+        let ids = activeDisplays()
+        switch displayChoice {
+        case .main:
+            return CGMainDisplayID()
+        case .specific(let id):
+            if ids.contains(id) { return id }
+            return CGMainDisplayID()
+        case .auto:
+            if let ext = ids.first(where: { CGDisplayIsBuiltin($0) == 0 }) {
+                return ext
+            }
+            return CGMainDisplayID()
+        }
+    }
+
+    private func rebuildDisplayMenu() {
+        displayMenu.removeAllItems()
+
+        let autoItem = NSMenuItem(title: "自动（优先 AirPlay 扩展屏）", action: #selector(selectAutoDisplay), keyEquivalent: "")
+        autoItem.target = self
+        autoItem.state = (displayChoice == .auto) ? .on : .off
+        displayMenu.addItem(autoItem)
+
+        let mainItem = NSMenuItem(title: "主显示器", action: #selector(selectMainDisplay), keyEquivalent: "")
+        mainItem.target = self
+        mainItem.state = (displayChoice == .main) ? .on : .off
+        displayMenu.addItem(mainItem)
+
+        displayMenu.addItem(NSMenuItem.separator())
+        for (idx, id) in activeDisplays().enumerated() {
+            let b = CGDisplayBounds(id)
+            let tag = CGDisplayIsBuiltin(id) != 0 ? "内建" : "外接/AirPlay"
+            let title = "显示器 \(idx + 1)（\(Int(b.width))×\(Int(b.height)) · \(tag)）"
+            let item = NSMenuItem(title: title, action: #selector(selectSpecificDisplay(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = NSNumber(value: id)
+            item.state = (displayChoice == .specific(id)) ? .on : .off
+            displayMenu.addItem(item)
+        }
+    }
+
+    @objc private func selectAutoDisplay() {
+        displayChoice = .auto
+        rebuildDisplayMenu()
+    }
+
+    @objc private func selectMainDisplay() {
+        displayChoice = .main
+        rebuildDisplayMenu()
+    }
+
+    @objc private func selectSpecificDisplay(_ sender: NSMenuItem) {
+        if let num = sender.representedObject as? NSNumber {
+            displayChoice = .specific(num.uint32Value)
+            rebuildDisplayMenu()
+        }
+    }
+
+    private func updateStatusUI() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            let trusted = AXIsProcessTrusted()
+            self.accessMenuItem.title = trusted ? "辅助功能权限：已授权 ✓" : "辅助功能权限：未授权（点击授权）"
+            if self.isConnected {
+                let rttText = self.lastRttMs.map { " · \($0)ms" } ?? ""
+                self.statusItem.button?.title = "Airflow ✓"
+                self.statusMenuItem.title = "状态：已连接 Windows\(rttText)"
+            } else {
+                self.statusItem.button?.title = "Airflow…"
+                self.statusMenuItem.title = "状态：等待连接 \(self.config.host):\(self.config.port)"
+            }
+        }
+    }
+
+    private func connectNext() {
+        reconnectWork?.cancel()
+        connection?.cancel()
+        recvBuffer.removeAll(keepingCapacity: false)
+
+        let targetHost: String
+        if useBackupHost, let b = config.backupHost, !b.isEmpty {
+            targetHost = b
+        } else {
+            targetHost = config.host
+        }
+        useBackupHost.toggle()
+
+        let tcpOpts = NWProtocolTCP.Options()
+        tcpOpts.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcpOpts)
+        guard let nwPort = NWEndpoint.Port(rawValue: config.port) else { return }
+        let conn = NWConnection(host: NWEndpoint.Host(targetHost), port: nwPort, using: params)
+        connection = conn
+
+        conn.stateUpdateHandler = { [weak self] state in
+            guard let self = self else { return }
+            switch state {
+            case .ready:
+                self.isConnected = true
+                self.sendHello()
+                self.updateStatusUI()
+                self.receiveLoop(conn)
+            case .failed(_), .cancelled:
+                self.isConnected = false
+                self.updateStatusUI()
+                self.scheduleReconnect()
+            default:
+                break
+            }
+        }
+        conn.start(queue: netQueue)
+        updateStatusUI()
+    }
+
+    private func scheduleReconnect() {
+        reconnectWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.connectNext()
+        }
+        reconnectWork = work
+        netQueue.asyncAfter(deadline: .now() + 2.0, execute: work)
+    }
+
+    private func sendJSON(_ dict: [String: Any]) {
+        guard let conn = connection, isConnected,
+              var data = try? JSONSerialization.data(withJSONObject: dict) else {
+            return
+        }
+        data.append(0x0A)
+        conn.send(content: data, completion: .contentProcessed { _ in })
+    }
+
+    private func sendHello() {
+        let name = Host.current().localizedName ?? "Mac"
+        sendJSON([
+            "type": "hello",
+            "version": 1,
+            "token": config.token,
+            "deviceName": name,
+        ])
+    }
+
+    private func receiveLoop(_ conn: NWConnection) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self = self else { return }
+            if let data = data, !data.isEmpty {
+                self.recvBuffer.append(data)
+                while let nl = self.recvBuffer.firstIndex(of: 0x0A) {
+                    let line = self.recvBuffer.subdata(in: self.recvBuffer.startIndex..<nl)
+                    self.recvBuffer.removeSubrange(self.recvBuffer.startIndex...nl)
+                    self.handleLine(line)
+                }
+            }
+            if isComplete || error != nil {
+                self.isConnected = false
+                self.updateStatusUI()
+                self.scheduleReconnect()
+                return
+            }
+            self.receiveLoop(conn)
+        }
+    }
+
+    private func handleLine(_ line: Data) {
+        guard !line.isEmpty,
+              let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+              let type = obj["type"] as? String else {
+            return
+        }
+        switch type {
+        case "ping":
+            if let ts = obj["ts"] {
+                sendJSON(["type": "pong", "ts": ts])
+            }
+        case "mouse_move":
+            if let nx = obj["x"] as? Double, let ny = obj["y"] as? Double {
+                DispatchQueue.main.async { self.injectMouseMove(nx: nx, ny: ny) }
+            }
+        case "mouse_btn":
+            if let btn = obj["btn"] as? String,
+               let down = obj["down"] as? Bool,
+               let nx = obj["x"] as? Double,
+               let ny = obj["y"] as? Double {
+                DispatchQueue.main.async { self.injectMouseButton(btn: btn, down: down, nx: nx, ny: ny) }
+            }
+        case "mouse_scroll":
+            let dx = Int32((obj["dx"] as? NSNumber)?.intValue ?? 0)
+            let dy = Int32((obj["dy"] as? NSNumber)?.intValue ?? 0)
+            DispatchQueue.main.async { self.injectScroll(dx: dx, dy: dy) }
+        case "key":
+            if let code = (obj["code"] as? NSNumber)?.uint16Value,
+               let down = obj["down"] as? Bool {
+                let mods = obj["mods"] as? [String] ?? []
+                DispatchQueue.main.async { self.injectKey(code: code, down: down, mods: mods) }
+            }
+        case "clipboard":
+            if let text = obj["text"] as? String, !text.isEmpty {
+                DispatchQueue.main.async { self.applyRemoteClipboard(text) }
+            }
+        default:
+            break
+        }
+    }
+
+    private func mappedPoint(nx: Double, ny: Double) -> CGPoint {
+        let bounds = CGDisplayBounds(targetDisplayID())
+        let cx = max(0.0, min(1.0, nx))
+        let cy = max(0.0, min(1.0, ny))
+        return CGPoint(
+            x: bounds.origin.x + cx * max(1.0, bounds.size.width - 1.0),
+            y: bounds.origin.y + cy * max(1.0, bounds.size.height - 1.0)
+        )
+    }
+
+    private func injectMouseMove(nx: Double, ny: Double) {
+        let pt = mappedPoint(nx: nx, ny: ny)
+        let evType: CGEventType
+        let button: CGMouseButton
+        if leftButtonDown {
+            evType = .leftMouseDragged
+            button = .left
+        } else if rightButtonDown {
+            evType = .rightMouseDragged
+            button = .right
+        } else {
+            evType = .mouseMoved
+            button = .left
+        }
+        CGWarpMouseCursorPosition(pt)
+        if let ev = CGEvent(mouseEventSource: nil, mouseType: evType, mouseCursorPosition: pt, mouseButton: button) {
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func injectMouseButton(btn: String, down: Bool, nx: Double, ny: Double) {
+        let pt = mappedPoint(nx: nx, ny: ny)
+        CGWarpMouseCursorPosition(pt)
+
+        let button: CGMouseButton
+        let evType: CGEventType
+        switch btn {
+        case "right":
+            button = .right
+            evType = down ? .rightMouseDown : .rightMouseUp
+            rightButtonDown = down
+        case "middle":
+            button = .center
+            evType = down ? .otherMouseDown : .otherMouseUp
+        default:
+            button = .left
+            evType = down ? .leftMouseDown : .leftMouseUp
+            leftButtonDown = down
+        }
+
+        if down {
+            let now = CFAbsoluteTimeGetCurrent()
+            let dist = abs(pt.x - lastClickPoint.x) + abs(pt.y - lastClickPoint.y)
+            if now - lastClickTime <= 0.45 && dist <= 6.0 {
+                clickCount = min(3, clickCount + 1)
+            } else {
+                clickCount = 1
+            }
+            lastClickTime = now
+            lastClickPoint = pt
+        }
+
+        if let ev = CGEvent(mouseEventSource: nil, mouseType: evType, mouseCursorPosition: pt, mouseButton: button) {
+            ev.setIntegerValueField(.mouseEventClickState, value: clickCount)
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func injectScroll(dx: Int32, dy: Int32) {
+        if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func injectKey(code: CGKeyCode, down: Bool, mods: [String]) {
+        guard let ev = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down) else {
+            return
+        }
+        var flags: CGEventFlags = []
+        for m in mods {
+            switch m {
+            case "cmd": flags.insert(.maskCommand)
+            case "ctrl": flags.insert(.maskControl)
+            case "alt": flags.insert(.maskAlternate)
+            case "shift": flags.insert(.maskShift)
+            default: break
+            }
+        }
+        ev.flags = flags
+        ev.post(tap: .cghidEventTap)
+    }
+
+    private func startClipboardWatcher() {
+        pasteboardTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            guard let self = self, self.isConnected else { return }
+            let pb = NSPasteboard.general
+            guard pb.changeCount != self.lastChangeCount else { return }
+            self.lastChangeCount = pb.changeCount
+            guard let text = pb.string(forType: .string), !text.isEmpty else { return }
+            if text == self.lastRemoteClipboard { return }
+            self.lastRemoteClipboard = text
+            self.sendJSON(["type": "clipboard", "text": text])
+        }
+    }
+
+    private func applyRemoteClipboard(_ text: String) {
+        lastRemoteClipboard = text
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        lastChangeCount = pb.changeCount
+    }
+}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let delegate = AirflowCompanionApp()
+app.delegate = delegate
+app.run()

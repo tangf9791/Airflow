@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import shutil
 import sys
 import winreg
@@ -109,7 +110,12 @@ class Settings:
     last_client_mac: str = ""          # 上次连接设备 MAC（用于查 IPv4）
     force_ipv4: bool = True            # 关闭以太网 IPv6，强制 AirPlay 走 IPv4（避免前缀变动导致掉线）
     fps_telemetry: bool = True         # 启用 uxplay -FPSdata 实时帧率遥测
-    kvm_enabled: bool = False          # 随程序启动 Deskflow 键盘共享
+    link_enabled: bool = True          # Airflow Link 原生 Mac 伴侣（窗口级键鼠 + 剪贴板）
+    link_port: int = 24810             # Airflow Link 端口
+    link_token: str = ""               # 配对口令（空=自动生成 6 位数字）
+    link_swap_ctrl_cmd: bool = False   # 互换 Windows Ctrl 与 Mac Command
+    link_clipboard: bool = True        # 启用双向剪贴板同步
+    kvm_enabled: bool = False          # 随程序启动 Deskflow 键盘共享（旧版兼容）
     lan_share: bool = False            # 局域网分享 Mac 客户端下载页
     deskflow_path: str = ""            # Deskflow 可执行文件路径（空=自动检测/内置）
 
@@ -186,6 +192,12 @@ def _sanitize(s: Settings) -> Settings:
         s.fps = 60
     if not isinstance(s.monitor_index, int) or isinstance(s.monitor_index, bool) or s.monitor_index < 0:
         s.monitor_index = 0
+    if (not isinstance(s.link_port, int) or isinstance(s.link_port, bool)
+            or not (1024 <= s.link_port <= 65535)):
+        s.link_port = 24810
+    s.link_token = (s.link_token or "").strip()
+    if not s.link_token:
+        s.link_token = str(secrets.randbelow(900000) + 100000)
     rect = s.window_rect
     if not (isinstance(rect, list) and len(rect) == 4
             and all(isinstance(v, int) and not isinstance(v, bool) for v in rect)

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import plistlib
 import re
 import shlex
 import subprocess
@@ -40,20 +41,25 @@ from PyQt6.QtWidgets import (
     QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
+from airflow_link import AirflowLinkServer
 from config import APP_NAME, Settings, load_settings, save_settings, set_autostart
 from kvm import extract_portable, portable_dir, resolve_deskflow
 from lanshare import LanShare
+from link_protocol import normalize_point
 from netutil import is_lan_ipv4, local_ip
 from settings_dialog import SettingsDialog
 
-APP_VERSION = "2.9.1"
+APP_VERSION = "2.10.0"
 LOG_FILE = Path(tempfile.gettempdir()) / "Airflow.log"
 _MAX_LOG_BYTES = 2 * 1024 * 1024
 
 VK_F1 = 0x70
 VK_F2 = 0x71
 VK_F3 = 0x72
+VK_F4 = 0x73
 VK_F5 = 0x74
+VK_TAB = 0x09
+VK_SHIFT = 0x10
 VK_CONTROL = 0x11
 VK_MENU = 0x12
 VK_LWIN = 0x5B
@@ -76,6 +82,7 @@ def log(msg: str) -> None:
 
 
 FIREWALL_RULE = "Airflow uxplay"
+FIREWALL_LINK_RULE = "Airflow Link"
 
 
 def runtime_dir() -> Path:
@@ -173,6 +180,29 @@ def ensure_firewall_rule(exe: Path) -> None:
         shell32.ShellExecuteW(None, "runas", "cmd.exe", args, None, 0)
     except OSError as exc:
         log(f"firewall: 调用失败 {exc}")
+
+
+def ensure_link_firewall_rule(exe: Path) -> None:
+    """确保 Airflow.exe 的伴侣/局域网分享入站规则存在（仅打包版，只需一次 UAC）。"""
+    try:
+        res = subprocess.run(
+            ["netsh", "advfirewall", "firewall", "show", "rule",
+             f"name={FIREWALL_LINK_RULE}", "verbose"],
+            capture_output=True, text=True, timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if res.returncode == 0 and _parse_firewall_rule_ok(res.stdout or "", str(exe)):
+            return
+    except (OSError, subprocess.SubprocessError):
+        return
+    log("firewall: 添加 Airflow Link 放行规则（如弹出 UAC 请点“是”）")
+    args = (f'/c netsh advfirewall firewall delete rule name="{FIREWALL_LINK_RULE}" >nul 2>&1 & '
+            f'netsh advfirewall firewall add rule name="{FIREWALL_LINK_RULE}" dir=in action=allow '
+            f'program="{exe}" enable=yes profile=any')
+    try:
+        shell32.ShellExecuteW(None, "runas", "cmd.exe", args, None, 0)
+    except OSError as exc:
+        log(f"firewall: Airflow Link 调用失败 {exc}")
 
 
 def _bonjour_state() -> str:
@@ -437,6 +467,8 @@ shell32.ShellExecuteW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCW
 shell32.ShellExecuteW.restype = ctypes.c_void_p
 user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
 user32.GetCursorPos.restype = wintypes.BOOL
+user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+user32.ClientToScreen.restype = wintypes.BOOL
 user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 user32.GetAsyncKeyState.restype = ctypes.c_short
 user32.SetCursor.argtypes = [ctypes.c_void_p]
@@ -514,10 +546,22 @@ def embed_sdl_window(child_hwnd: int, parent_hwnd: int) -> None:
     user32.ShowWindow(child_hwnd, 5)  # SW_SHOW
 
 
-# ================= 全局键盘钩子 =================
+# ================= 全局键盘 / 鼠标钩子 =================
 WH_KEYBOARD_LL = 13
+WH_MOUSE_LL = 14
 WM_KEYDOWN = 0x0100
+WM_KEYUP = 0x0101
 WM_SYSKEYDOWN = 0x0104
+WM_SYSKEYUP = 0x0105
+WM_MOUSEMOVE = 0x0200
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
+WM_RBUTTONDOWN = 0x0204
+WM_RBUTTONUP = 0x0205
+WM_MBUTTONDOWN = 0x0207
+WM_MBUTTONUP = 0x0208
+WM_MOUSEWHEEL = 0x020A
+WM_MOUSEHWHEEL = 0x020E
 VK_ESCAPE = 0x1B
 VK_Q = 0x51
 
@@ -532,11 +576,21 @@ class _KBDLLHOOKSTRUCT(ctypes.Structure):
     ]
 
 
-_LowLevelKeyboardProc = ctypes.WINFUNCTYPE(
+class _MSLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("pt", wintypes.POINT),
+        ("mouseData", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+_LowLevelHookProc = ctypes.WINFUNCTYPE(
     ctypes.c_ssize_t, ctypes.c_int, ctypes.c_size_t, ctypes.c_ssize_t
 )
 
-user32.SetWindowsHookExW.argtypes = [ctypes.c_int, _LowLevelKeyboardProc,
+user32.SetWindowsHookExW.argtypes = [ctypes.c_int, _LowLevelHookProc,
                                      wintypes.HINSTANCE, wintypes.DWORD]
 user32.SetWindowsHookExW.restype = ctypes.c_void_p
 user32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
@@ -559,11 +613,13 @@ kernel32.GetLastError.restype = wintypes.DWORD
 
 
 class GlobalHotkeyHook:
-    """低层键盘钩子：ESC/Q 退出；F1 打开设置（即使焦点在 uxplay 窗口里）。"""
+    """低层键盘钩子：Airflow 热键与 Mac 控制模式键盘转发。"""
 
     def __init__(self, target_hwnd: int, dialog_check=None, settings_callback=None,
                  uxplay_pid_fn=None, restart_callback=None, present_callback=None,
-                 lan_callback=None):
+                 lan_callback=None, toggle_capture_callback=None,
+                 release_capture_callback=None, capture_active_fn=None,
+                 key_forward_callback=None):
         self._target_hwnd = target_hwnd
         self._dialog_check = dialog_check or (lambda: False)
         self._settings_callback = settings_callback
@@ -571,8 +627,12 @@ class GlobalHotkeyHook:
         self._restart_callback = restart_callback
         self._present_callback = present_callback
         self._lan_callback = lan_callback
+        self._toggle_capture_callback = toggle_capture_callback
+        self._release_capture_callback = release_capture_callback
+        self._capture_active_fn = capture_active_fn or (lambda: False)
+        self._key_forward_callback = key_forward_callback
         self._handle = None
-        self._proc = _LowLevelKeyboardProc(self._callback)
+        self._proc = _LowLevelHookProc(self._callback)
 
     def _is_foreground_ours(self) -> bool:
         """仅当前台窗口是本程序或其 uxplay 子进程时才处理热键，
@@ -587,6 +647,19 @@ class GlobalHotkeyHook:
         return wpid.value == self._uxplay_pid_fn()
 
     @staticmethod
+    def _current_mods() -> list[str]:
+        mods: list[str] = []
+        if user32.GetAsyncKeyState(VK_SHIFT) & 0x8000:
+            mods.append("shift")
+        if user32.GetAsyncKeyState(VK_CONTROL) & 0x8000:
+            mods.append("ctrl")
+        if user32.GetAsyncKeyState(VK_MENU) & 0x8000:
+            mods.append("alt")
+        if (user32.GetAsyncKeyState(VK_LWIN) & 0x8000) or (user32.GetAsyncKeyState(VK_RWIN) & 0x8000):
+            mods.append("cmd")
+        return mods
+
+    @staticmethod
     def _has_modifier() -> bool:
         """忽略带有 Ctrl / Alt / Win 修饰键的组合键（如 Ctrl+Q、Alt+F4）。"""
         return any(
@@ -595,28 +668,50 @@ class GlobalHotkeyHook:
         )
 
     def _callback(self, n_code, w_param, l_param):
-        if n_code == 0 and w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
+        if n_code == 0 and w_param in (WM_KEYDOWN, WM_SYSKEYDOWN, WM_KEYUP, WM_SYSKEYUP):
             if self._dialog_check():
-                # 设置对话框打开时，把按键让给对话框处理（如 ESC 关闭对话框）
                 return user32.CallNextHookEx(self._handle, n_code, w_param, l_param)
-            if not self._has_modifier() and self._is_foreground_ours():
+            if self._is_foreground_ours():
                 info = ctypes.cast(l_param, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
-                if info.vkCode == VK_F1 and self._settings_callback:
-                    # 只置标志位，由主循环异步打开设置，避免在钩子回调里直接操作 Qt
-                    self._settings_callback()
-                    return 1  # 吞掉按键
-                if info.vkCode == VK_F5 and self._restart_callback:
-                    self._restart_callback()
-                    return 1
-                if info.vkCode == VK_F2 and self._present_callback:
-                    self._present_callback()
-                    return 1
-                if info.vkCode == VK_F3 and self._lan_callback:
-                    self._lan_callback()
-                    return 1
-                if info.vkCode in (VK_ESCAPE, VK_Q):
-                    user32.PostMessageW(self._target_hwnd, WM_CLOSE, 0, 0)
-                    return 1
+                is_down = w_param in (WM_KEYDOWN, WM_SYSKEYDOWN)
+                has_mod = self._has_modifier()
+
+                # Mac 控制模式下（F4 切换 / Alt+Tab 自动放行 / F1 设置保留）
+                if self._capture_active_fn():
+                    alt_down = bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000)
+                    if is_down and info.vkCode == VK_TAB and alt_down:
+                        if self._release_capture_callback:
+                            self._release_capture_callback()
+                        return user32.CallNextHookEx(self._handle, n_code, w_param, l_param)
+                    if is_down and not has_mod and info.vkCode == VK_F4 and self._toggle_capture_callback:
+                        self._toggle_capture_callback()
+                        return 1
+                    if is_down and not has_mod and info.vkCode == VK_F1 and self._settings_callback:
+                        self._settings_callback()
+                        return 1
+                    if self._key_forward_callback:
+                        self._key_forward_callback(int(info.vkCode), is_down, self._current_mods())
+                        return 1
+
+                if is_down and not has_mod:
+                    if info.vkCode == VK_F1 and self._settings_callback:
+                        self._settings_callback()
+                        return 1
+                    if info.vkCode == VK_F4 and self._toggle_capture_callback:
+                        self._toggle_capture_callback()
+                        return 1
+                    if info.vkCode == VK_F5 and self._restart_callback:
+                        self._restart_callback()
+                        return 1
+                    if info.vkCode == VK_F2 and self._present_callback:
+                        self._present_callback()
+                        return 1
+                    if info.vkCode == VK_F3 and self._lan_callback:
+                        self._lan_callback()
+                        return 1
+                    if info.vkCode in (VK_ESCAPE, VK_Q):
+                        user32.PostMessageW(self._target_hwnd, WM_CLOSE, 0, 0)
+                        return 1
         return user32.CallNextHookEx(self._handle, n_code, w_param, l_param)
 
     def install(self) -> bool:
@@ -633,6 +728,104 @@ class GlobalHotkeyHook:
         if self._handle:
             user32.UnhookWindowsHookEx(self._handle)
             self._handle = None
+
+
+class GlobalMouseHook:
+    """低层鼠标钩子：仅在 Mac 控制模式激活且前台为 Airflow 时转发鼠标事件。"""
+
+    def __init__(self, target_hwnd: int, dialog_check, capture_active_fn,
+                 uxplay_pid_fn, video_rect_fn, link_server: AirflowLinkServer):
+        self._target_hwnd = target_hwnd
+        self._dialog_check = dialog_check
+        self._capture_active_fn = capture_active_fn
+        self._uxplay_pid_fn = uxplay_pid_fn
+        self._video_rect_fn = video_rect_fn
+        self._link = link_server
+        self._handle = None
+        self._proc = _LowLevelHookProc(self._callback)
+
+    def _is_foreground_ours(self) -> bool:
+        fg = user32.GetForegroundWindow()
+        if not fg:
+            return False
+        if fg == self._target_hwnd:
+            return True
+        wpid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(fg, ctypes.byref(wpid))
+        return wpid.value == self._uxplay_pid_fn()
+
+    def _callback(self, n_code, w_param, l_param):
+        if n_code == 0 and self._capture_active_fn() and not self._dialog_check():
+            if self._is_foreground_ours():
+                info = ctypes.cast(l_param, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
+                if (info.flags & 0x01) == 0:  # 忽略注入事件
+                    origin = wintypes.POINT(0, 0)
+                    user32.ClientToScreen(self._target_hwnd, ctypes.byref(origin))
+                    cx = info.pt.x - origin.x
+                    cy = info.pt.y - origin.y
+                    vx, vy, vw, vh = self._video_rect_fn()
+                    norm = normalize_point(cx, cy, vx, vy, vw, vh)
+                    if norm is not None:
+                        nx, ny = norm
+                        if w_param == WM_MOUSEMOVE:
+                            self._link.send_mouse_move(nx, ny)
+                            return user32.CallNextHookEx(self._handle, n_code, w_param, l_param)
+                        if w_param in (WM_LBUTTONDOWN, WM_LBUTTONUP):
+                            self._link.send_mouse_button("left", w_param == WM_LBUTTONDOWN, nx, ny)
+                            return 1
+                        if w_param in (WM_RBUTTONDOWN, WM_RBUTTONUP):
+                            self._link.send_mouse_button("right", w_param == WM_RBUTTONDOWN, nx, ny)
+                            return 1
+                        if w_param in (WM_MBUTTONDOWN, WM_MBUTTONUP):
+                            self._link.send_mouse_button("middle", w_param == WM_MBUTTONDOWN, nx, ny)
+                            return 1
+                        if w_param == WM_MOUSEWHEEL:
+                            delta = ctypes.c_short((info.mouseData >> 16) & 0xFFFF).value
+                            self._link.send_mouse_scroll(0, int(delta / 4))
+                            return 1
+                        if w_param == WM_MOUSEHWHEEL:
+                            delta = ctypes.c_short((info.mouseData >> 16) & 0xFFFF).value
+                            self._link.send_mouse_scroll(int(delta / 4), 0)
+                            return 1
+        return user32.CallNextHookEx(self._handle, n_code, w_param, l_param)
+
+    def install(self) -> bool:
+        if self._handle:
+            return True
+        self._handle = user32.SetWindowsHookExW(
+            WH_MOUSE_LL, self._proc, kernel32.GetModuleHandleW(None), 0
+        )
+        ok = bool(self._handle)
+        log(f"global mouse hook installed: {ok}")
+        return ok
+
+    def uninstall(self) -> None:
+        if self._handle:
+            user32.UnhookWindowsHookEx(self._handle)
+            self._handle = None
+
+
+def _parse_fps_plist(xml_text: str) -> dict | None:
+    """解析 uxplay -FPSdata 输出的 Apple XML plist 遥测块。"""
+    if not xml_text or "<plist" not in xml_text:
+        return None
+    try:
+        data = plistlib.loads(xml_text.encode("utf-8", errors="ignore"))
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(data, dict):
+        return None
+    tx_bps = float(data.get("txUsageAvg", 0) or 0) * 8.0
+    cap_bps = float(data.get("txCapacityAvg", 0) or 0) * 8.0
+    return {
+        "encoder_fps": float(data.get("encoderCurrentFPS", 0) or 0),
+        "sent_fps": float(data.get("sentFramesAvg", 0) or 0),
+        "submit_fps": float(data.get("submitSurfaceFPS", 0) or 0),
+        "rtt_ms": int(round(float(data.get("rttAvg", 0) or 0))),
+        "loss": float(data.get("lossAvg", 0) or 0),
+        "tx_mbps": tx_bps / 1_000_000.0,
+        "cap_mbps": cap_bps / 1_000_000.0,
+    }
 
 
 def _classify_uxplay_event(data: str) -> dict:
@@ -845,19 +1038,31 @@ class ReceiverWindow(QWidget):
         self._child_hwnd: int = 0
         self._proc: QProcess | None = None
         self._hook: GlobalHotkeyHook | None = None
+        self._mouse_hook: GlobalMouseHook | None = None
         self._restart_requested = False
         self._connected = False
         self._connected_at: datetime | None = None
         self._client_type = "other"
         self._stream_size: tuple[int, int] | None = None
         self._live_fps: float | None = None
+        self._live_rtt_ms: int | None = None
+        self._plist_buf: str = ""
         self._last_fps_log = 0.0
         self._active_present = "fullscreen"
         self._present_requested = False
         self._lan_requested = False
+        self._toggle_capture_requested = False
+        self._release_capture_requested = False
+        self._mac_input_active = False
+        self._link_rtt_ms: float | None = None
+        self._last_remote_clip = ""
         self._chooser = None
         self._kvm_proc: QProcess | None = None
         self._lan = LanShare()
+        self._link = AirflowLinkServer(self)
+        self._link.connected_changed.connect(self._on_link_connected_changed)
+        self._link.clipboard_received.connect(self._on_remote_clipboard_received)
+        self._link.rtt_updated.connect(self._on_link_rtt_updated)
         self._bonjour_ok = True
         self._tray: QSystemTrayIcon | None = None
         self._cursor_hidden = False
@@ -939,8 +1144,12 @@ class ReceiverWindow(QWidget):
         if not self._no_uxplay:
             self._ensure_bonjour()
             self._prepare_runtime()
+        self._ensure_link_server()
         self._ensure_lan_share()
         self._update_lan_ui()
+        clip = QApplication.clipboard()
+        if clip is not None:
+            clip.dataChanged.connect(self._on_local_clipboard_changed)
         if self._no_uxplay:
             self._status.setText("测试模式：已跳过 uxplay 启动\n\n按 ESC 或 Q 退出")
             return
@@ -1039,14 +1248,95 @@ class ReceiverWindow(QWidget):
         log(f"bonjour: auto-install ok={self._bonjour_ok}")
 
     def _ensure_lan_share(self) -> None:
-        """局域网分享只在“键盘共享 + 局域网分享”都开启时提供。"""
-        if not (self._settings.kvm_enabled and self._settings.lan_share):
+        """局域网分享在「Mac 伴侣/键盘共享 + 局域网分享」开启时提供。"""
+        want = (self._settings.link_enabled or self._settings.kvm_enabled) and self._settings.lan_share
+        if not want:
             if self._lan.running:
                 self._lan.stop()
-                log("lan share stopped (kvm/lan disabled)")
+                log("lan share stopped (link/kvm/lan disabled)")
             return
-        ok, msg = self._lan.start()
+        ok, msg = self._lan.start(
+            link_port=self._settings.link_port,
+            link_token=self._settings.link_token,
+        )
         log(f"lan share: {msg if ok else 'failed: ' + msg}")
+
+    def _ensure_link_server(self) -> None:
+        if self._no_uxplay or not self._settings.link_enabled:
+            if self._link.running:
+                self._set_mac_capture(False, "link disabled")
+                self._link.stop()
+                log("airflow link stopped")
+            return
+        if not self._link.running:
+            ok, msg = self._link.start(self._settings.link_port, self._settings.link_token)
+            log(f"airflow link: {msg if ok else 'failed: ' + msg}")
+            if ok and getattr(sys, "frozen", False):
+                ensure_link_firewall_rule(Path(sys.executable).resolve())
+
+    def _link_status_text(self) -> str:
+        if not self._settings.link_enabled:
+            return "Mac 伴侣服务已关闭"
+        if self._link.is_connected:
+            rtt = f" · {self._link_rtt_ms:.1f}ms" if self._link_rtt_ms is not None else ""
+            return f"已连接 {self._link.peer_label}{rtt}（按 F4 接管/释放键鼠）"
+        return f"伴侣端口：{self._settings.link_port} · 等待 Mac 伴侣连接（连接后按 F4 接管键鼠）"
+
+    def _on_link_connected_changed(self, connected: bool, peer: str) -> None:
+        log(f"airflow link: connected={connected} peer={peer}")
+        if not connected:
+            self._link_rtt_ms = None
+            self._set_mac_capture(False, "link disconnected")
+        self._update_overlay()
+
+    def _on_link_rtt_updated(self, rtt_ms: float) -> None:
+        self._link_rtt_ms = rtt_ms
+
+    def _on_local_clipboard_changed(self) -> None:
+        if not (self._settings.link_enabled and self._settings.link_clipboard and self._link.is_connected):
+            return
+        clip = QApplication.clipboard()
+        if clip is None:
+            return
+        text = clip.text()
+        if not text or text == self._last_remote_clip:
+            return
+        self._link.send_clipboard(text)
+
+    def _on_remote_clipboard_received(self, text: str) -> None:
+        if not (self._settings.link_enabled and self._settings.link_clipboard):
+            return
+        self._last_remote_clip = text
+        clip = QApplication.clipboard()
+        if clip is not None and clip.text() != text:
+            clip.setText(text)
+            log(f"clipboard synced from Mac ({len(text)} chars)")
+
+    def _set_mac_capture(self, active: bool, reason: str = "") -> None:
+        if active and not self._link.is_connected:
+            active = False
+        if self._mac_input_active == active:
+            return
+        self._mac_input_active = active
+        log(f"mac capture: {active} ({reason or 'toggle'})")
+        self._update_overlay()
+
+    def _toggle_mac_capture(self) -> None:
+        if not self._link.is_connected:
+            self._status.setText(
+                "Mac 伴侣尚未连接\n"
+                "请在 Mac 上运行 Airflow Companion（设置 → Mac 控制 可复制安装命令）")
+            if not self._connected:
+                QTimer.singleShot(4000, self._restore_idle_status)
+            return
+        self._set_mac_capture(not self._mac_input_active, "F4")
+
+    def _video_rect_in_window(self) -> tuple[int, int, int, int]:
+        rect = wintypes.RECT()
+        user32.GetClientRect(int(self.winId()), ctypes.byref(rect))
+        return self._compute_video_rect(
+            rect.right, rect.bottom, self._active_present, self._stream_size
+        )
 
     def _lan_hint(self) -> str:
         if self._lan.running:
@@ -1113,6 +1403,8 @@ class ReceiverWindow(QWidget):
         self._client_type = "other"
         self._stream_size = None
         self._live_fps = None
+        self._live_rtt_ms = None
+        self._plist_buf = ""
         self._active_present = "fullscreen"
         if self._chooser is not None:
             self._chooser.hide()
@@ -1121,7 +1413,7 @@ class ReceiverWindow(QWidget):
         self._status.setText(
             f"等待 iPad 投屏连接…{warn}\n设备名：{self._settings.device_name}\n"
             f"版本：{APP_VERSION}\n\n"
-            f"按 F1 设置 · F5 重启投屏 · 按 ESC 或 Q 退出"
+            f"按 F1 设置 · F4 控 Mac · F5 重启投屏 · 按 ESC 或 Q 退出"
         )
         self._update_lan_ui()
         if self._settings.standalone:
@@ -1173,6 +1465,7 @@ class ReceiverWindow(QWidget):
                 log_file=str(LOG_FILE),
                 lan_url=self._lan.url() if self._lan.running else "",
                 is_streaming=self._connected,
+                link_status=self._link_status_text(),
             )
             if dlg.exec():
                 new = dlg.result_settings()
@@ -1214,7 +1507,11 @@ class ReceiverWindow(QWidget):
                     import netopt
                     msg = netopt.set_ipv6_enabled(not new.force_ipv4)
                     log(f"ipv6 setting: {msg}")
-                if old.lan_share != new.lan_share or old.kvm_enabled != new.kvm_enabled:
+                if old.link_enabled != new.link_enabled or old.link_port != new.link_port:
+                    self._link.stop()
+                    self._ensure_link_server()
+                if (old.lan_share != new.lan_share or old.kvm_enabled != new.kvm_enabled
+                        or old.link_enabled != new.link_enabled):
                     self._ensure_lan_share()
                 self._update_lan_ui()
                 if not self._connected:
@@ -1395,6 +1692,13 @@ class ReceiverWindow(QWidget):
         super().keyPressEvent(event)
 
     def _check_settings_request(self) -> None:
+        if self._release_capture_requested:
+            self._release_capture_requested = False
+            self._set_mac_capture(False, "Alt+Tab")
+        if self._toggle_capture_requested:
+            self._toggle_capture_requested = False
+            self._toggle_mac_capture()
+            return
         if self._lan_requested:
             self._lan_requested = False
             self._copy_lan_link()
@@ -1431,7 +1735,10 @@ class ReceiverWindow(QWidget):
         self._client_type = "other"
         self._stream_size = None
         self._live_fps = None
+        self._live_rtt_ms = None
+        self._plist_buf = ""
         self._child_hwnd = 0
+        self._set_mac_capture(False, "stream disconnected")
         if self._chooser is not None:
             self._chooser.hide()
         self._restore_idle_status()
@@ -1439,8 +1746,56 @@ class ReceiverWindow(QWidget):
         self._update_lan_ui()
         self._update_overlay()
 
+    def _consume_plist_telemetry(self, data: str) -> str:
+        """从 uxplay 输出中剥离并解析 Apple XML plist 遥测块，返回剩余普通日志文本。"""
+        remaining: list[str] = []
+        for raw_line in data.splitlines():
+            stripped = raw_line.strip()
+            if not self._plist_buf:
+                if "<?xml" in stripped or "<plist" in stripped:
+                    idx = stripped.find("<?xml")
+                    if idx < 0:
+                        idx = stripped.find("<plist")
+                    head = stripped[:idx].strip()
+                    if head:
+                        remaining.append(head)
+                    self._plist_buf = stripped[idx:]
+                else:
+                    remaining.append(raw_line)
+                    continue
+            else:
+                self._plist_buf += "\n" + raw_line
+
+            if "</plist>" in self._plist_buf:
+                end_idx = self._plist_buf.find("</plist>") + len("</plist>")
+                xml_block = self._plist_buf[:end_idx]
+                tail = self._plist_buf[end_idx:].strip()
+                self._plist_buf = ""
+                if tail:
+                    remaining.append(tail)
+                info = _parse_fps_plist(xml_block)
+                if info:
+                    fps = info["sent_fps"] or info["encoder_fps"]
+                    if fps > 0:
+                        self._live_fps = fps
+                    self._live_rtt_ms = info["rtt_ms"]
+                    now = time.monotonic()
+                    if now - self._last_fps_log >= 30.0:
+                        self._last_fps_log = now
+                        log(
+                            f"telemetry: sent={info['sent_fps']:.0f}/{info['encoder_fps']:.0f}fps "
+                            f"rtt={info['rtt_ms']}ms loss={info['loss']:.3f}% "
+                            f"tx={info['tx_mbps']:.1f}/{info['cap_mbps']:.0f}Mbps"
+                        )
+            elif len(self._plist_buf) > 16384:
+                self._plist_buf = ""
+        return "\n".join(remaining).strip()
+
     def _on_uxplay_output(self, proc) -> None:
-        data = bytes(proc.readAllStandardOutput()).decode("utf-8", "replace").strip()
+        raw = bytes(proc.readAllStandardOutput()).decode("utf-8", "replace").strip()
+        if not raw:
+            return
+        data = self._consume_plist_telemetry(raw)
         if not data:
             return
         evt = _classify_uxplay_event(data)
@@ -1560,12 +1915,12 @@ class ReceiverWindow(QWidget):
             self._show_from_tray()
 
     def _update_lan_ui(self) -> None:
-        enabled = self._settings.kvm_enabled and self._settings.lan_share
+        enabled = (self._settings.link_enabled or self._settings.kvm_enabled) and self._settings.lan_share
         if enabled and self._lan.running and not self._shutting_down:
             url = self._lan.url()
             self._lan_label.setText(
-                f"Mac 客户端下载：{url}\n"
-                f"在 Mac 的浏览器地址栏输入上面的网址即可下载")
+                f"Mac 伴侣 / 客户端：{url}\n"
+                f"在 Mac 终端运行：curl -fsSL {url.rstrip('/')}/companion.sh | bash")
             self._lan_label.show()
             self._lan_btn.show()
         else:
@@ -1579,12 +1934,12 @@ class ReceiverWindow(QWidget):
         self._status.setText(
             f"等待 iPad 投屏连接…{warn}\n设备名：{self._settings.device_name}\n"
             f"版本：{APP_VERSION}\n\n"
-            f"按 F1 设置 · F5 重启投屏 · 按 ESC 或 Q 退出")
+            f"按 F1 设置 · F4 控 Mac · F5 重启投屏 · 按 ESC 或 Q 退出")
 
     def _copy_lan_link(self) -> None:
         if not self._lan.running:
             self._status.setText(
-                "局域网分享未开启\n请在 设置 → 键盘共享 中勾选「局域网分享」并保存")
+                "局域网分享未开启\n请在 设置 → Mac 控制 中勾选「局域网分享」并保存")
             QTimer.singleShot(5000, self._restore_idle_status)
             return
         url = self._lan.url()
@@ -1610,9 +1965,16 @@ class ReceiverWindow(QWidget):
 
     # ---------- 状态角标 / 鼠标指针 ----------
     def _update_overlay(self) -> None:
-        if (not self._settings.status_overlay or not self.isVisible()
-                or self._dialog_open):
+        if (not self.isVisible() or self._dialog_open
+                or (not self._settings.status_overlay and not self._mac_input_active)):
             self._overlay.hide()
+            return
+        if self._mac_input_active and not self._settings.status_overlay:
+            rtt = f" · {self._link_rtt_ms:.0f}ms" if self._link_rtt_ms is not None else ""
+            self._overlay.set_text(f"Mac 控制中{rtt}（按 F4 释放）")
+            self._overlay.place(self._target_screen())
+            if not self._overlay.isVisible():
+                self._overlay.show()
             return
         s = self._settings
         state = "投屏中" if self._connected else "等待连接"
@@ -1621,23 +1983,31 @@ class ReceiverWindow(QWidget):
             state += f" {secs // 3600:02d}:{secs % 3600 // 60:02d}:{secs % 60:02d}"
         size = "原机" if s.video_size == "auto" else s.video_size
         fps = "默认" if s.fps == 30 else str(s.fps)
-        live = (f" · 实测 {self._live_fps:.1f}fps"
-                if self._connected and self._live_fps is not None else "")
+        live = ""
+        if self._connected and self._live_fps is not None:
+            live = f" · 实测 {self._live_fps:.0f}fps"
+            if self._live_rtt_ms is not None:
+                live += f"/{self._live_rtt_ms}ms"
+        ctrl = " · Mac控制中(F4)" if self._mac_input_active else ""
         self._overlay.set_text(
-            f"{s.device_name} · {size} @ {fps}fps{live} · {state}")
+            f"{s.device_name} · {size} @ {fps}fps{live} · {state}{ctrl}")
         self._overlay.place(self._target_screen())
         if not self._overlay.isVisible():
             self._overlay.show()
 
     def _sync_topmost(self) -> None:
-        """前台是本程序时保持置顶；切到别的应用时主动取消置顶，确保 Alt+Tab 能正常切换。"""
-        if not self._settings.always_on_top or not self.isVisible():
+        """前台是本程序时保持置顶；切到别的应用时主动取消置顶并释放 Mac 键鼠接管。"""
+        if not self.isVisible():
             return
         hwnd = int(self.winId())
         if not hwnd:
             return
         fg = user32.GetForegroundWindow()
         ours = (fg == hwnd)
+        if not ours and self._mac_input_active:
+            self._set_mac_capture(False, "window unfocused")
+        if not self._settings.always_on_top:
+            return
         if not ours and self._dialog_open:
             return  # 设置窗口打开时不要动
         try:
@@ -1661,6 +2031,7 @@ class ReceiverWindow(QWidget):
         """全屏 + 前台是本程序时，闲置 2 秒自动隐藏鼠标指针。"""
         self._sync_topmost()
         active = (self._settings.hide_cursor
+                  and not self._mac_input_active
                   and self._settings.display_mode == "fullscreen"
                   and self.isVisible()
                   and user32.GetForegroundWindow() == int(self.winId()))
@@ -1712,9 +2083,12 @@ class ReceiverWindow(QWidget):
         if self._tray is not None:
             self._tray.hide()
         self._save_window_rect()
+        if self._mouse_hook:
+            self._mouse_hook.uninstall()
         if self._hook:
             self._hook.uninstall()
         self._stop_kvm()
+        self._link.stop()
         self._lan.stop()
         self._stop_uxplay()
         set_prevent_sleep(False)  # 释放熄屏/休眠抑制
@@ -1762,6 +2136,11 @@ def main() -> int:
     app.setApplicationName(APP_NAME)
 
     window = ReceiverWindow(settings, no_uxplay, smoke_seconds, screenshot)
+    ux_pid_fn = lambda: (  # noqa: E731
+        int(window._proc.processId())
+        if window._proc and window._proc.state() != QProcess.ProcessState.NotRunning
+        else 0
+    )
     window._hook = GlobalHotkeyHook(
         int(window.winId()),
         dialog_check=lambda: window._dialog_open,
@@ -1769,12 +2148,24 @@ def main() -> int:
         restart_callback=lambda: setattr(window, "_restart_requested", True),
         present_callback=lambda: setattr(window, "_present_requested", True),
         lan_callback=lambda: setattr(window, "_lan_requested", True),
-        uxplay_pid_fn=lambda: (int(window._proc.processId())
-                               if window._proc
-                               and window._proc.state() != QProcess.ProcessState.NotRunning
-                               else 0),
+        toggle_capture_callback=lambda: setattr(window, "_toggle_capture_requested", True),
+        release_capture_callback=lambda: setattr(window, "_release_capture_requested", True),
+        capture_active_fn=lambda: window._mac_input_active,
+        key_forward_callback=lambda vk, down, mods: window._link.send_key(
+            vk, down, mods, swap_ctrl_cmd=window._settings.link_swap_ctrl_cmd
+        ),
+        uxplay_pid_fn=ux_pid_fn,
     )
     window._hook.install()
+    window._mouse_hook = GlobalMouseHook(
+        int(window.winId()),
+        dialog_check=lambda: window._dialog_open,
+        capture_active_fn=lambda: window._mac_input_active,
+        uxplay_pid_fn=ux_pid_fn,
+        video_rect_fn=window._video_rect_in_window,
+        link_server=window._link,
+    )
+    window._mouse_hook.install()
 
     window.start()
     rc = app.exec()

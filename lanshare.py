@@ -20,21 +20,21 @@ _PAGE = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Airflow · Mac 客户端</title>
+<title>Airflow · Mac 伴侣与客户端</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
   body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
     background: radial-gradient(1200px 600px at 20% 0%, #1b2a4a 0%, #0d0f14 60%);
     color: #e8e8ec; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; padding: 28px; }
-  .card { width: min(640px, 100%); background: rgba(255,255,255,.04); border: 1px solid rgba(255,255,255,.09);
+  .card { width: min(660px, 100%); background: rgba(255,255,255,.04); border: 1px solid rgba(255,255,255,.09);
     border-radius: 18px; padding: 30px; }
   h1 { margin: 0 0 4px; font-size: 26px; }
-  .sub { margin: 0 0 24px; color: #9aa3b2; font-size: 14px; }
-  .big { display: block; width: 100%; text-align: center; text-decoration: none; padding: 16px 18px;
-    border-radius: 12px; border: none; cursor: pointer; font-size: 17px; font-weight: 700;
-    background: linear-gradient(135deg, #38bdf8, #7c3aed); color: #fff; margin: 8px 0; }
-  .big.alt { background: #1e293b; border: 1px solid #3b4a63; color: #dbeafe; font-weight: 600; font-size: 16px; }
+  .sub { margin: 0 0 22px; color: #9aa3b2; font-size: 14px; }
+  .big { display: block; width: 100%; text-align: center; text-decoration: none; padding: 15px 18px;
+    border-radius: 12px; border: none; cursor: pointer; font-size: 16px; font-weight: 700;
+    background: linear-gradient(135deg, #38bdf8, #7c3aed); color: #fff; margin: 10px 0; }
+  .big.alt { background: #1e293b; border: 1px solid #3b4a63; color: #dbeafe; font-weight: 600; font-size: 15px; }
   .big:active { transform: translateY(1px); }
   .step { color: #9aa3b2; font-size: 13px; line-height: 1.75; margin: 8px 0 0; }
   .cmd { margin: 10px 0 4px; padding: 13px 15px; border-radius: 10px; background: #0a0d13; border: 1px solid #2a3444;
@@ -44,38 +44,45 @@ _PAGE = """<!doctype html>
   .note { margin-top: 14px; color: #f0a04b; font-size: 12px; line-height: 1.7; }
   .meta { margin-top: 22px; color: #6f7889; font-size: 12px; }
   h2 { margin: 22px 0 4px; font-size: 15px; color: #c9d1e0; }
+  details { margin-top: 18px; border-top: 1px solid rgba(255,255,255,.08); padding-top: 14px; }
+  summary { cursor: pointer; color: #9aa3b2; font-size: 13px; }
 </style>
 </head>
 <body>
   <div class="card">
-    <h1>Airflow</h1>
-    <p class="sub">Mac 键盘共享客户端 · 自动匹配这台 Windows 电脑</p>
+    <h1>Airflow Mac 伴侣</h1>
+    <p class="sub">原生菜单栏应用（无第三方依赖）· 窗口级键鼠控制 + 双向剪贴板同步</p>
 
-    <h2>方式一：下载后双击（推荐）</h2>
-    <a class="big" href="/client.zip">下载 Mac 客户端（.zip）</a>
-    <p class="step">解压后双击 <b>Airflow-Mac-Client.command</b>。
-    如果提示“未验证的开发者”，右键点它 → 打开 → 再点“打开”即可（只需一次）。</p>
+    <h2>Mac 终端一行编译安装（推荐）</h2>
+    <div class="cmd" id="cmdCompanion">curl -fsSL http://{{IP}}:{{PORT}}/companion.sh | bash</div>
+    <button class="big" onclick="copyById('cmdCompanion', 'okCompanion')">复制安装命令</button>
+    <span class="ok" id="okCompanion">已复制，去 Mac 终端粘贴回车即可</span>
+    <p class="step">会在 Mac 端原生编译为 <b>/Applications/Airflow Companion.app</b>（约 3~5 秒）。
+    首次运行请在「系统设置 → 隐私与安全性 → 辅助功能」勾选 <b>Airflow Companion</b>。
+    在 Windows 投屏窗口按 <b>F4</b> 即可随时接管/释放 Mac 键鼠，剪贴板自动双向同步。</p>
 
-    <h2>方式二：终端一行命令</h2>
-    <div class="cmd" id="cmd">curl -fsSL http://{{IP}}:{{PORT}}/install.sh | bash</div>
-    <button class="big alt" onclick="copyCmd()">复制命令</button>
-    <span class="ok" id="ok">已复制，去 Mac 终端粘贴回车即可</span>
+    <details>
+      <summary>旧版兼容方案：Deskflow KVM 客户端（不推荐）</summary>
+      <h2>方式一：下载后双击</h2>
+      <a class="big alt" href="/client.zip">下载 Deskflow 客户端脚本（.zip）</a>
+      <h2>方式二：终端一行命令</h2>
+      <div class="cmd" id="cmdLegacy">curl -fsSL http://{{IP}}:{{PORT}}/install.sh | bash</div>
+      <button class="big alt" onclick="copyById('cmdLegacy', 'okLegacy')">复制旧版命令</button>
+      <span class="ok" id="okLegacy">已复制</span>
+    </details>
 
-    <p class="note">首次运行会自动下载安装 Deskflow（需联网）。之后在
-    「系统设置 → 隐私与安全性 → 辅助功能」勾选 Deskflow。
-    退出：按 Ctrl+C，会有提示音和通知。</p>
-    <p class="meta">Windows 端：{{IP}}:{{PORT}} · 仅限本局域网访问</p>
+    <p class="meta">Windows 端：{{IP}}:{{PORT}}（伴侣端口 {{LINK_PORT}}）· 仅限本局域网访问</p>
   </div>
   <script>
-    function copyCmd() {
-      var t = document.getElementById('cmd').innerText;
-      function done() { var ok = document.getElementById('ok'); ok.style.display = 'inline';
+    function copyById(id, okId) {
+      var t = document.getElementById(id).innerText;
+      function done() { var ok = document.getElementById(okId); ok.style.display = 'inline';
         setTimeout(function () { ok.style.display = 'none'; }, 2500); }
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(t).then(done, fallback);
       } else { fallback(); }
       function fallback() {
-        var r = document.createRange(); r.selectNode(document.getElementById('cmd'));
+        var r = document.createRange(); r.selectNode(document.getElementById(id));
         var sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
         try { document.execCommand('copy'); done(); } catch (e) {}
       }
@@ -100,6 +107,28 @@ def build_client_zip() -> bytes | None:
         info.date_time = time.localtime()[:6]
         zf.writestr(info, text.encode("utf-8"))
     return buf.getvalue()
+
+
+def build_companion_script(share_port: int, link_port: int, link_token: str) -> str | None:
+    """生成已注入 PC IP / 主机名 / 端口 / 口令的 Mac 伴侣一键编译脚本。"""
+    tpl = kvm.mac_asset_text("setup-companion.sh")
+    ip = kvm.local_ip()
+    if tpl is None or not ip:
+        return None
+    try:
+        import socket
+        host = socket.gethostname().split(".")[0] + ".local"
+    except OSError:
+        host = ""
+    out = tpl.replace('PC_IP="__AIRFLOW_PC_IP__"', f'PC_IP="{ip}"')
+    if host:
+        out = out.replace('PC_HOST="__AIRFLOW_PC_HOST__"', f'PC_HOST="{host}"')
+    else:
+        out = out.replace('PC_HOST="__AIRFLOW_PC_HOST__"', 'PC_HOST=""')
+    out = out.replace('SHARE_PORT="__AIRFLOW_SHARE_PORT__"', f'SHARE_PORT="{share_port}"')
+    out = out.replace('LINK_PORT="__AIRFLOW_LINK_PORT__"', f'LINK_PORT="{link_port}"')
+    out = out.replace('LINK_TOKEN="__AIRFLOW_LINK_TOKEN__"', f'LINK_TOKEN="{link_token}"')
+    return out
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -159,16 +188,52 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _send_companion_sh(self) -> None:
+        share_port = int(getattr(self.server, "airflow_port", _DEFAULT_PORT))
+        link_port = int(getattr(self.server, "link_port", 24810))
+        link_token = str(getattr(self.server, "link_token", ""))
+        text = build_companion_script(share_port, link_port, link_token)
+        if text is None:
+            self.send_error(500, "companion script unavailable")
+            return
+        data = text.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_companion_swift(self) -> None:
+        text = kvm.mac_asset_text("AirflowCompanion.swift")
+        if text is None:
+            self.send_error(404, "AirflowCompanion.swift unavailable")
+            return
+        data = text.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_GET(self):
         path = self.path.split("?", 1)[0]
-        if path in ("/client.zip", "/app.zip", "/Airflow-Mac-Client.zip"):
+        if path in ("/companion.sh", "/companion"):
+            self._send_companion_sh()
+        elif path == "/AirflowCompanion.swift":
+            self._send_companion_swift()
+        elif path in ("/client.zip", "/app.zip", "/Airflow-Mac-Client.zip"):
             self._send_zip()
         elif path in ("/install.sh", "/install"):
             self._send_install()
         elif path in ("/", "/index.html"):
             ip = html.escape(kvm.local_ip() or "127.0.0.1")
-            body = (_PAGE.replace("{{IP}}", ip)
-                         .replace("{{PORT}}", str(getattr(self.server, "airflow_port", 0))))
+            body = (
+                _PAGE.replace("{{IP}}", ip)
+                     .replace("{{PORT}}", str(getattr(self.server, "airflow_port", 0)))
+                     .replace("{{LINK_PORT}}", str(getattr(self.server, "link_port", 24810)))
+            )
             self._send_html(body)
         elif path in ("/download", "/Airflow-Mac-Client.command"):
             self._send_client()
@@ -191,12 +256,15 @@ class LanShare:
     def url(self) -> str:
         return f"http://{kvm.local_ip()}:{self.port}/"
 
-    def start(self, port: int = _DEFAULT_PORT) -> tuple[bool, str]:
+    def start(self, port: int = _DEFAULT_PORT, link_port: int = 24810,
+              link_token: str = "") -> tuple[bool, str]:
         if self._httpd is not None:
+            self._httpd.link_port = link_port
+            self._httpd.link_token = link_token
             return True, self.url()
         if kvm.local_ip() == "":
             return False, "无法获取本机局域网 IP"
-        if kvm.mac_client_text() is None:
+        if kvm.mac_asset_text("setup-companion.sh") is None and kvm.mac_client_text() is None:
             return False, "未找到 Mac 客户端模板（安装包不完整）"
         for p in range(port, port + _MAX_TRIES):
             try:
@@ -205,6 +273,8 @@ class LanShare:
                 continue
             httpd.daemon_threads = True
             httpd.airflow_port = p
+            httpd.link_port = link_port
+            httpd.link_token = link_token
             self._httpd = httpd
             self.port = p
             self._thread = threading.Thread(
