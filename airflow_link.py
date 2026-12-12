@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 import queue
 import socket
 import threading
@@ -10,7 +11,9 @@ import time
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
-from link_protocol import DEFAULT_LINK_PORT, PROTOCOL_VERSION, decode_msg, encode_msg, map_vk_to_mac
+from link_protocol import (
+    DEFAULT_LINK_PORT, PROTOCOL_VERSION, decode_msg, encode_msg, map_vk_and_mods,
+)
 
 
 class AirflowLinkServer(QObject):
@@ -38,8 +41,8 @@ class AirflowLinkServer(QObject):
         self._connected: bool = False
         self._last_move_ts: float = 0.0
         self._delta_lock = threading.Lock()
-        self._pending_dx: int = 0
-        self._pending_dy: int = 0
+        self._pending_dx: float = 0.0
+        self._pending_dy: float = 0.0
         self._last_delta_flush: float = 0.0
         self._last_remote_clip: str = ""
         self._last_sent_clip: str = ""
@@ -130,21 +133,22 @@ class AirflowLinkServer(QObject):
 
     def _flush_delta(self) -> None:
         with self._delta_lock:
-            dx, dy = self._pending_dx, self._pending_dy
-            self._pending_dx = 0
-            self._pending_dy = 0
-            if dx == 0 and dy == 0:
+            ix = int(math.trunc(self._pending_dx))
+            iy = int(math.trunc(self._pending_dy))
+            if ix == 0 and iy == 0:
                 return
+            self._pending_dx -= ix
+            self._pending_dy -= iy
             self._last_delta_flush = time.monotonic()
-        self._enqueue({"type": "mouse_delta", "dx": dx, "dy": dy})
+        self._enqueue({"type": "mouse_delta", "dx": ix, "dy": iy})
 
-    def send_mouse_delta(self, dx: int, dy: int) -> None:
+    def send_mouse_delta(self, dx: float, dy: float) -> None:
         if not self._connected or (dx == 0 and dy == 0):
             return
         flush_now = False
         with self._delta_lock:
-            self._pending_dx += int(dx)
-            self._pending_dy += int(dy)
+            self._pending_dx += float(dx)
+            self._pending_dy += float(dy)
             if time.monotonic() - self._last_delta_flush >= 0.004:
                 flush_now = True
         if flush_now:
@@ -182,22 +186,13 @@ class AirflowLinkServer(QObject):
         self._flush_delta()
         self._enqueue({"type": "mouse_scroll", "dx": int(dx), "dy": int(dy)})
 
-    def send_key(self, vk: int, down: bool, mods: list[str], swap_ctrl_cmd: bool = False) -> None:
-        code = map_vk_to_mac(vk, swap_ctrl_cmd=swap_ctrl_cmd)
+    def send_key(self, vk: int, down: bool, mods: list[str],
+                 swap_ctrl_cmd: bool = False, keymap_preset: str | None = None) -> None:
+        preset = keymap_preset or ("win_habit" if swap_ctrl_cmd else "passthrough")
+        code, mapped_mods = map_vk_and_mods(vk, mods, preset=preset)
         if code is None:
             return
         self._flush_delta()
-        mapped_mods = list(mods)
-        if swap_ctrl_cmd:
-            swapped: list[str] = []
-            for m in mapped_mods:
-                if m == "ctrl":
-                    swapped.append("cmd")
-                elif m == "cmd":
-                    swapped.append("ctrl")
-                else:
-                    swapped.append(m)
-            mapped_mods = swapped
         self._enqueue({
             "type": "key",
             "code": code,
@@ -240,8 +235,8 @@ class AirflowLinkServer(QObject):
 
     def _drop_client(self, sock: socket.socket) -> None:
         with self._delta_lock:
-            self._pending_dx = 0
-            self._pending_dy = 0
+            self._pending_dx = 0.0
+            self._pending_dy = 0.0
         with self._lock:
             if self._client_sock is sock:
                 self._client_sock = None

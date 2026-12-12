@@ -46,11 +46,11 @@ from airflow_link import AirflowLinkServer
 from config import APP_NAME, Settings, load_settings, save_settings, set_autostart
 from kvm import extract_portable, portable_dir, resolve_deskflow
 from lanshare import LanShare
-from link_protocol import normalize_point
+from link_protocol import TOGGLE_KEY_VK, normalize_point
 from netutil import is_lan_ipv4, local_ip
 from settings_dialog import SettingsDialog
 
-APP_VERSION = "2.11.0"
+APP_VERSION = "2.12.0"
 LOG_FILE = Path(tempfile.gettempdir()) / "Airflow.log"
 _MAX_LOG_BYTES = 2 * 1024 * 1024
 
@@ -63,7 +63,11 @@ VK_TAB = 0x09
 VK_LEFT = 0x25
 VK_RIGHT = 0x27
 VK_SHIFT = 0x10
+VK_LSHIFT = 0xA0
+VK_RSHIFT = 0xA1
 VK_CONTROL = 0x11
+VK_LCONTROL = 0xA2
+VK_RCONTROL = 0xA3
 VK_MENU = 0x12
 VK_LMENU = 0xA4
 VK_RMENU = 0xA5
@@ -686,13 +690,13 @@ kernel32.GetLastError.restype = wintypes.DWORD
 
 
 class GlobalHotkeyHook:
-    """低层键盘钩子：Airflow 热键与 Mac 控制模式分层快捷键路由。"""
+    """低层键盘钩子：Airflow 热键与纯净 Mac 控制模式（内部追踪修饰键状态）。"""
 
     def __init__(self, target_hwnd: int, dialog_check=None, settings_callback=None,
                  uxplay_pid_fn=None, restart_callback=None, present_callback=None,
                  lan_callback=None, toggle_capture_callback=None,
                  release_capture_callback=None, capture_active_fn=None,
-                 key_forward_callback=None, alt_tab_mode_fn=None):
+                 key_forward_callback=None, toggle_vk_fn=None):
         self._target_hwnd = target_hwnd
         self._dialog_check = dialog_check or (lambda: False)
         self._settings_callback = settings_callback
@@ -704,8 +708,10 @@ class GlobalHotkeyHook:
         self._release_capture_callback = release_capture_callback
         self._capture_active_fn = capture_active_fn or (lambda: False)
         self._key_forward_callback = key_forward_callback
-        self._alt_tab_mode_fn = alt_tab_mode_fn or (lambda: "windows")
-        self._mac_alt_tab_active = False
+        self._toggle_vk_fn = toggle_vk_fn or (lambda: VK_F4)
+        self._held_vks: set[int] = set()
+        self._toggle_is_down = False
+        self._swallow_toggle_up = False
         self._handle = None
         self._proc = _LowLevelHookProc(self._callback)
 
@@ -721,111 +727,89 @@ class GlobalHotkeyHook:
         user32.GetWindowThreadProcessId(fg, ctypes.byref(wpid))
         return wpid.value == self._uxplay_pid_fn()
 
-    @staticmethod
-    def _current_mods() -> list[str]:
+    def _held_mods(self) -> list[str]:
+        """完全从内部 _held_vks 集合计算当前修饰键，避免被吞键后 GetAsyncKeyState 失真。"""
         mods: list[str] = []
-        if user32.GetAsyncKeyState(VK_SHIFT) & 0x8000:
+        if self._held_vks & {VK_SHIFT, VK_LSHIFT, VK_RSHIFT}:
             mods.append("shift")
-        if user32.GetAsyncKeyState(VK_CONTROL) & 0x8000:
+        if self._held_vks & {VK_CONTROL, VK_LCONTROL, VK_RCONTROL}:
             mods.append("ctrl")
-        if user32.GetAsyncKeyState(VK_MENU) & 0x8000:
+        if self._held_vks & {VK_MENU, VK_LMENU, VK_RMENU}:
             mods.append("alt")
-        if (user32.GetAsyncKeyState(VK_LWIN) & 0x8000) or (user32.GetAsyncKeyState(VK_RWIN) & 0x8000):
+        if self._held_vks & {VK_LWIN, VK_RWIN}:
             mods.append("cmd")
         return mods
 
+    def release_all_held(self) -> None:
+        """退出 Mac 代理模式时向 Mac 补发所有已按下键位的 KeyUp，防止卡键。"""
+        if not self._held_vks:
+            return
+        vks = list(self._held_vks)
+        self._held_vks.clear()
+        if self._key_forward_callback:
+            for vk in vks:
+                self._key_forward_callback(vk, False, [])
+
     @staticmethod
-    def _has_modifier() -> bool:
-        """忽略带有 Ctrl / Alt / Win 修饰键的组合键（如 Ctrl+Q、Alt+F4）。"""
+    def _has_other_modifier(ignore_vk: int = 0) -> bool:
+        """检查是否有除 ignore_vk 外的修饰键按下。"""
         return any(
-            user32.GetAsyncKeyState(vk) & 0x8000
-            for vk in (VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN)
+            vk != ignore_vk and (user32.GetAsyncKeyState(vk) & 0x8000)
+            for vk in (VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN)
         )
 
     def _callback(self, n_code, w_param, l_param):
         if n_code == 0 and w_param in (WM_KEYDOWN, WM_SYSKEYDOWN, WM_KEYUP, WM_SYSKEYUP):
             if self._dialog_check():
                 return user32.CallNextHookEx(self._handle, n_code, w_param, l_param)
+            info = ctypes.cast(l_param, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
+            vk = int(info.vkCode)
+            is_down = w_param in (WM_KEYDOWN, WM_SYSKEYDOWN)
+            toggle_vk = int(self._toggle_vk_fn())
+
+            if not is_down and vk == toggle_vk and self._swallow_toggle_up:
+                self._toggle_is_down = False
+                self._swallow_toggle_up = False
+                return 1
+
             if self._is_foreground_ours():
-                info = ctypes.cast(l_param, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
-                is_down = w_param in (WM_KEYDOWN, WM_SYSKEYDOWN)
-                has_mod = self._has_modifier()
-
-                # Mac 控制模式下：系统级切屏快捷键放行给 Windows，其余按设置路由给 Mac
-                if self._capture_active_fn():
-                    ctrl_down = bool(user32.GetAsyncKeyState(VK_CONTROL) & 0x8000)
-                    alt_down = bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000)
-                    win_down = bool(
-                        (user32.GetAsyncKeyState(VK_LWIN) & 0x8000)
-                        or (user32.GetAsyncKeyState(VK_RWIN) & 0x8000)
-                    )
-
-                    # Ctrl+Win+Left/Right (虚拟桌面) & Win+Tab (任务视图) 永远归 Windows 并释放控制
-                    if is_down and win_down and (
-                        (ctrl_down and info.vkCode in (VK_LEFT, VK_RIGHT))
-                        or info.vkCode == VK_TAB
-                    ):
-                        self._mac_alt_tab_active = False
-                        if self._release_capture_callback:
-                            self._release_capture_callback()
-                        return user32.CallNextHookEx(self._handle, n_code, w_param, l_param)
-
-                    # Alt+Tab 按用户配置分流：切 Windows 窗口 或 Mac Cmd+Tab
-                    if info.vkCode == VK_TAB and (alt_down or self._mac_alt_tab_active):
-                        if self._alt_tab_mode_fn() == "mac":
-                            if self._key_forward_callback:
-                                if is_down and not self._mac_alt_tab_active:
-                                    self._mac_alt_tab_active = True
-                                    self._key_forward_callback(VK_LMENU, False, [])
-                                    self._key_forward_callback(VK_LWIN, True, ["cmd"])
-                                mods = ["cmd"]
-                                if user32.GetAsyncKeyState(VK_SHIFT) & 0x8000:
-                                    mods.append("shift")
-                                self._key_forward_callback(VK_TAB, is_down, mods)
+                # 专属切换键（默认 F4）：唯一退出/切换 Mac 代理模式的按键
+                if vk == toggle_vk and self._toggle_capture_callback:
+                    if is_down:
+                        if self._toggle_is_down:
                             return 1
-                        if is_down:
-                            self._mac_alt_tab_active = False
-                            if self._release_capture_callback:
-                                self._release_capture_callback()
-                            return user32.CallNextHookEx(self._handle, n_code, w_param, l_param)
+                        if self._capture_active_fn() or not self._has_other_modifier(toggle_vk):
+                            self._toggle_is_down = True
+                            self._swallow_toggle_up = True
+                            self._toggle_capture_callback()
+                            return 1
+                    else:
+                        self._toggle_is_down = False
 
-                    if not is_down and info.vkCode in (VK_MENU, VK_LMENU, VK_RMENU) and self._mac_alt_tab_active:
-                        self._mac_alt_tab_active = False
-                        if self._key_forward_callback:
-                            self._key_forward_callback(VK_LWIN, False, [])
-                        return 1
-
-                    if is_down and not has_mod and info.vkCode == VK_F4 and self._toggle_capture_callback:
-                        self._mac_alt_tab_active = False
-                        self._toggle_capture_callback()
-                        return 1
-                    if is_down and not has_mod and info.vkCode == VK_F1 and self._settings_callback:
-                        self._mac_alt_tab_active = False
-                        if self._release_capture_callback:
-                            self._release_capture_callback()
-                        self._settings_callback()
-                        return 1
+                # 方案 A 纯净模式：除切换键外，全部键位（含 Ctrl/Tab/Alt/Win）完整交给 Mac
+                if self._capture_active_fn():
+                    if is_down:
+                        self._held_vks.add(vk)
+                    else:
+                        self._held_vks.discard(vk)
                     if self._key_forward_callback:
-                        self._key_forward_callback(int(info.vkCode), is_down, self._current_mods())
-                        return 1
+                        self._key_forward_callback(vk, is_down, self._held_mods())
+                    return 1
 
-                if is_down and not has_mod:
-                    if info.vkCode == VK_F1 and self._settings_callback:
+                if is_down and not self._has_other_modifier():
+                    if vk == VK_F1 and self._settings_callback:
                         self._settings_callback()
                         return 1
-                    if info.vkCode == VK_F4 and self._toggle_capture_callback:
-                        self._toggle_capture_callback()
-                        return 1
-                    if info.vkCode == VK_F5 and self._restart_callback:
+                    if vk == VK_F5 and self._restart_callback:
                         self._restart_callback()
                         return 1
-                    if info.vkCode == VK_F2 and self._present_callback:
+                    if vk == VK_F2 and self._present_callback:
                         self._present_callback()
                         return 1
-                    if info.vkCode == VK_F3 and self._lan_callback:
+                    if vk == VK_F3 and self._lan_callback:
                         self._lan_callback()
                         return 1
-                    if info.vkCode in (VK_ESCAPE, VK_Q):
+                    if vk in (VK_ESCAPE, VK_Q):
                         user32.PostMessageW(self._target_hwnd, WM_CLOSE, 0, 0)
                         return 1
         return user32.CallNextHookEx(self._handle, n_code, w_param, l_param)
@@ -851,7 +835,8 @@ class GlobalMouseHook:
 
     def __init__(self, target_hwnd: int, dialog_check, capture_active_fn,
                  uxplay_pid_fn, video_rect_fn, link_server: AirflowLinkServer,
-                 anchor_fn, click_capture_fn, enter_capture_callback):
+                 anchor_fn, click_capture_fn, enter_capture_callback,
+                 mouse_speed_fn=None, natural_scroll_fn=None):
         self._target_hwnd = target_hwnd
         self._dialog_check = dialog_check
         self._capture_active_fn = capture_active_fn
@@ -861,6 +846,8 @@ class GlobalMouseHook:
         self._anchor_fn = anchor_fn
         self._click_capture_fn = click_capture_fn
         self._enter_capture_callback = enter_capture_callback
+        self._mouse_speed_fn = mouse_speed_fn or (lambda: 1.0)
+        self._natural_scroll_fn = natural_scroll_fn or (lambda: True)
         self._handle = None
         self._proc = _LowLevelHookProc(self._callback)
 
@@ -884,7 +871,8 @@ class GlobalMouseHook:
                         dx = info.pt.x - ax
                         dy = info.pt.y - ay
                         if dx or dy:
-                            self._link.send_mouse_delta(dx, dy)
+                            speed = float(self._mouse_speed_fn())
+                            self._link.send_mouse_delta(dx * speed, dy * speed)
                         return 1  # 锁定 PC 光标在锚点，绝不撞屏幕边缘
                     if w_param in (WM_LBUTTONDOWN, WM_LBUTTONUP):
                         self._link.send_mouse_button_rel("left", w_param == WM_LBUTTONDOWN)
@@ -897,11 +885,13 @@ class GlobalMouseHook:
                         return 1
                     if w_param == WM_MOUSEWHEEL:
                         delta = ctypes.c_short((info.mouseData >> 16) & 0xFFFF).value
-                        self._link.send_mouse_scroll(0, int(delta / 3))
+                        sign = 1 if self._natural_scroll_fn() else -1
+                        self._link.send_mouse_scroll(0, sign * int(delta / 3))
                         return 1
                     if w_param == WM_MOUSEHWHEEL:
                         delta = ctypes.c_short((info.mouseData >> 16) & 0xFFFF).value
-                        self._link.send_mouse_scroll(int(delta / 3), 0)
+                        sign = 1 if self._natural_scroll_fn() else -1
+                        self._link.send_mouse_scroll(sign * int(delta / 3), 0)
                         return 1
                 elif w_param == WM_LBUTTONDOWN and self._click_capture_fn():
                     origin = wintypes.POINT(0, 0)
@@ -1061,7 +1051,7 @@ class QuickChooser(QDialog):
         row.addWidget(b2)
         row.addWidget(b3)
         root.addLayout(row)
-        self._remember = QCheckBox("记住为该客户端类型的默认")
+        self._remember = QCheckBox("记住为该客户端类型的默认（下次不再询问）")
         root.addWidget(self._remember)
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
@@ -1404,12 +1394,13 @@ class ReceiverWindow(QWidget):
                 ensure_link_firewall_rule(Path(sys.executable).resolve())
 
     def _link_status_text(self) -> str:
+        key = self._settings.link_toggle_key
         if not self._settings.link_enabled:
             return "Mac 伴侣服务已关闭"
         if self._link.is_connected:
             rtt = f" · {self._link_rtt_ms:.1f}ms" if self._link_rtt_ms is not None else ""
-            return f"已连接 {self._link.peer_label}{rtt}（按 F4 接管/释放键鼠）"
-        return f"伴侣端口：{self._settings.link_port} · 等待 Mac 伴侣连接（连接后按 F4 接管键鼠）"
+            return f"已连接 {self._link.peer_label}{rtt}（按 {key} 接管/释放键鼠）"
+        return f"伴侣端口：{self._settings.link_port} · 等待 Mac 伴侣连接（连接后按 {key} 接管键鼠）"
 
     def _on_link_connected_changed(self, connected: bool, peer: str) -> None:
         log(f"airflow link: connected={connected} peer={peer}")
@@ -1462,21 +1453,24 @@ class ReceiverWindow(QWidget):
             user32.SetCursorPos(pt.x, pt.y)
             _CURSOR_HIDER.hide()
         else:
+            if self._hook is not None:
+                self._hook.release_all_held()
             _CURSOR_HIDER.restore()
 
-        if reason in ("F4", "click"):
+        if reason in ("F4", "click", "toggle"):
             if active:
-                hint = ("F4 / Ctrl+Win+←→"
-                        if self._settings.link_alt_tab_mode == "mac"
-                        else "F4 / Alt+Tab")
-                self._show_overlay_toast(f"Mac 控制已开启（按 {hint} 释放）", 2.5)
+                self._show_overlay_toast(
+                    f"Mac 控制已开启（按 {self._settings.link_toggle_key} 切回本机）",
+                    2.5,
+                )
             else:
-                self._show_overlay_toast("已释放 Mac 控制", 2.0)
+                self._show_overlay_toast("已切回本机控制", 2.0)
         else:
             self._update_overlay()
 
     def _toggle_mac_capture(self) -> None:
-        log(f"F4 toggle capture: connected={self._link.is_connected} active={self._mac_input_active}")
+        log(f"toggle capture ({self._settings.link_toggle_key}): "
+            f"connected={self._link.is_connected} active={self._mac_input_active}")
         if not self._link.is_connected:
             self._show_overlay_toast(
                 "Mac 伴侣未连接 · 请检查 Mac 顶部 Airflow 图标及「本地网络」权限",
@@ -1488,7 +1482,7 @@ class ReceiverWindow(QWidget):
                     "请在 Mac 上运行 Airflow Companion（设置 → Mac 控制 可复制安装命令）")
                 QTimer.singleShot(4000, self._restore_idle_status)
             return
-        self._set_mac_capture(not self._mac_input_active, "F4")
+        self._set_mac_capture(not self._mac_input_active, "toggle")
 
     def _video_rect_in_window(self) -> tuple[int, int, int, int]:
         rect = wintypes.RECT()
@@ -1572,7 +1566,7 @@ class ReceiverWindow(QWidget):
         self._status.setText(
             f"等待 iPad 投屏连接…{warn}\n设备名：{self._settings.device_name}\n"
             f"版本：{APP_VERSION}\n\n"
-            f"按 F1 设置 · F4 控 Mac · F5 重启投屏 · 按 ESC 或 Q 退出"
+            f"按 F1 设置 · {self._settings.link_toggle_key} 控 Mac · F5 重启投屏 · 按 ESC 或 Q 退出"
         )
         self._update_lan_ui()
         if self._settings.standalone:
@@ -1730,6 +1724,7 @@ class ReceiverWindow(QWidget):
                 self._settings.mac_mode = mode
             elif self._client_type == "ipad":
                 self._settings.ipad_mode = mode
+            self._settings.ask_on_connect = False
             save_settings(self._settings)
         log(f"chooser: mode={mode} remember={remember}")
 
@@ -2098,7 +2093,7 @@ class ReceiverWindow(QWidget):
         self._status.setText(
             f"等待 iPad 投屏连接…{warn}\n设备名：{self._settings.device_name}\n"
             f"版本：{APP_VERSION}\n\n"
-            f"按 F1 设置 · F4 控 Mac · F5 重启投屏 · 按 ESC 或 Q 退出")
+            f"按 F1 设置 · {self._settings.link_toggle_key} 控 Mac · F5 重启投屏 · 按 ESC 或 Q 退出")
 
     def _copy_lan_link(self) -> None:
         if not self._lan.running:
@@ -2144,7 +2139,7 @@ class ReceiverWindow(QWidget):
             return
         if self._mac_input_active and not self._settings.status_overlay:
             rtt = f" · {self._link_rtt_ms:.0f}ms" if self._link_rtt_ms is not None else ""
-            self._overlay.set_text(f"Mac 控制中{rtt}（按 F4 释放）")
+            self._overlay.set_text(f"Mac 控制中{rtt}（按 {self._settings.link_toggle_key} 切回本机）")
             self._overlay.place(self._target_screen())
             if not self._overlay.isVisible():
                 self._overlay.show()
@@ -2161,7 +2156,7 @@ class ReceiverWindow(QWidget):
             live = f" · 实测 {self._live_fps:.0f}fps"
             if self._live_rtt_ms is not None:
                 live += f"/{self._live_rtt_ms}ms"
-        ctrl = " · Mac控制中(F4)" if self._mac_input_active else ""
+        ctrl = f" · Mac控制中({self._settings.link_toggle_key})" if self._mac_input_active else ""
         self._overlay.set_text(
             f"{s.device_name} · {size} @ {fps}fps{live} · {state}{ctrl}")
         self._overlay.place(self._target_screen())
@@ -2326,9 +2321,9 @@ def main() -> int:
         release_capture_callback=lambda: setattr(window, "_release_capture_requested", True),
         capture_active_fn=lambda: window._mac_input_active,
         key_forward_callback=lambda vk, down, mods: window._link.send_key(
-            vk, down, mods, swap_ctrl_cmd=window._settings.link_swap_ctrl_cmd
+            vk, down, mods, keymap_preset=window._settings.link_keymap_preset
         ),
-        alt_tab_mode_fn=lambda: window._settings.link_alt_tab_mode,
+        toggle_vk_fn=lambda: TOGGLE_KEY_VK.get(window._settings.link_toggle_key, VK_F4),
         uxplay_pid_fn=ux_pid_fn,
     )
     window._hook.install()
@@ -2346,6 +2341,8 @@ def main() -> int:
             and window._connected
         ),
         enter_capture_callback=lambda: setattr(window, "_enter_capture_requested", True),
+        mouse_speed_fn=lambda: window._settings.link_mouse_speed,
+        natural_scroll_fn=lambda: window._settings.link_natural_scroll,
     )
     window._mouse_hook.install()
 

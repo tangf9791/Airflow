@@ -72,6 +72,26 @@ LINK_ALT_TAB_MODES = [
     ("切回 Windows 窗口（自动释放）", "windows"),
     ("切换 Mac 应用（⌘+Tab，按 F4 / Ctrl+Win+←→ 返回）", "mac"),
 ]
+LINK_KEYMAP_PRESETS = [
+    ("Mac 物理键位（Alt→⌘ / Win→⌥ / Ctrl→⌃，推荐）", "mac_physical"),
+    ("Windows 习惯（Ctrl→⌘ / Alt→⌥ / Win→⌃）", "win_habit"),
+    ("直通（Win→⌘ / Alt→⌥ / Ctrl→⌃）", "passthrough"),
+]
+LINK_TOGGLE_KEYS = [
+    ("F4（默认）", "F4"),
+    ("右 Ctrl", "RCtrl"),
+    ("右 Alt", "RAlt"),
+    ("Scroll Lock", "ScrollLock"),
+    ("Pause", "Pause"),
+]
+LINK_MOUSE_SPEEDS = [
+    ("0.5×（精细）", 0.5),
+    ("0.75×", 0.75),
+    ("1.0×（标准）", 1.0),
+    ("1.25×", 1.25),
+    ("1.5×", 1.5),
+    ("2.0×（快速）", 2.0),
+]
 _VALID = {
     "video_size": {v for _, v in VIDEO_SIZES},
     "video_quality": {v for _, v in VIDEO_QUALITIES},
@@ -83,6 +103,8 @@ _VALID = {
     "video_sink": {v for _, v in VIDEO_SINKS},
     "link_capture_trigger": {v for _, v in LINK_TRIGGERS},
     "link_alt_tab_mode": {v for _, v in LINK_ALT_TAB_MODES},
+    "link_keymap_preset": {v for _, v in LINK_KEYMAP_PRESETS},
+    "link_toggle_key": {v for _, v in LINK_TOGGLE_KEYS},
 }
 
 
@@ -123,10 +145,14 @@ class Settings:
     link_enabled: bool = True          # Airflow Link 原生 Mac 伴侣（窗口级键鼠 + 剪贴板）
     link_port: int = 24810             # Airflow Link 端口
     link_token: str = ""               # 配对口令（空=自动生成 6 位数字）
-    link_swap_ctrl_cmd: bool = False   # 互换 Windows Ctrl 与 Mac Command
+    link_swap_ctrl_cmd: bool = False   # 旧版兼容字段
     link_clipboard: bool = True        # 启用双向剪贴板同步
     link_capture_trigger: str = "click_and_hotkey"  # click_and_hotkey | hotkey
     link_alt_tab_mode: str = "windows"              # windows | mac
+    link_keymap_preset: str = "mac_physical"        # mac_physical | win_habit | passthrough
+    link_toggle_key: str = "F4"                     # F4 | RCtrl | RAlt | ScrollLock | Pause
+    link_mouse_speed: float = 1.0                   # 0.25 ~ 4.0
+    link_natural_scroll: bool = True                # 与 Mac 触控板方向一致
     kvm_enabled: bool = False          # 随程序启动 Deskflow 键盘共享（旧版兼容）
     lan_share: bool = False            # 局域网分享 Mac 客户端下载页
     deskflow_path: str = ""            # Deskflow 可执行文件路径（空=自动检测/内置）
@@ -210,6 +236,12 @@ def _sanitize(s: Settings) -> Settings:
     s.link_token = (s.link_token or "").strip()
     if not s.link_token:
         s.link_token = str(secrets.randbelow(900000) + 100000)
+    if (isinstance(s.link_mouse_speed, bool)
+            or not isinstance(s.link_mouse_speed, (int, float))
+            or not (0.25 <= float(s.link_mouse_speed) <= 4.0)):
+        s.link_mouse_speed = 1.0
+    else:
+        s.link_mouse_speed = float(s.link_mouse_speed)
     rect = s.window_rect
     if not (isinstance(rect, list) and len(rect) == 4
             and all(isinstance(v, int) and not isinstance(v, bool) for v in rect)
@@ -234,6 +266,9 @@ def load_settings() -> Settings:
                 if isinstance(cur, bool):
                     if isinstance(val, bool):
                         setattr(s, f.name, val)
+                elif isinstance(cur, float):
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        setattr(s, f.name, float(val))
                 elif isinstance(cur, int):
                     if isinstance(val, int) and not isinstance(val, bool):
                         setattr(s, f.name, val)

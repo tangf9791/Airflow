@@ -14,9 +14,9 @@ from PyQt6.QtWidgets import (
 )
 
 from config import (
-    APP_NAME, DISPLAY_MODES, FLIP_MODES, FPS_OPTIONS, LINK_ALT_TAB_MODES,
-    LINK_TRIGGERS, PRESENT_MODES, ROTATE_MODES, VIDEO_QUALITIES, VIDEO_SINKS,
-    VIDEO_SIZES, Settings,
+    APP_NAME, DISPLAY_MODES, FLIP_MODES, FPS_OPTIONS, LINK_KEYMAP_PRESETS,
+    LINK_MOUSE_SPEEDS, LINK_TOGGLE_KEYS, LINK_TRIGGERS, PRESENT_MODES,
+    ROTATE_MODES, VIDEO_QUALITIES, VIDEO_SINKS, VIDEO_SIZES, Settings,
 )
 
 _DARK_QSS = """
@@ -239,18 +239,34 @@ class SettingsDialog(QDialog):
         kform = QFormLayout(kvm_tab)
         kform.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
 
-        self.link_check = QCheckBox("启用 Airflow Mac 伴侣服务（窗口级键鼠 + 剪贴板，按 F4 接管/释放）")
+        self.link_check = QCheckBox("启用 Airflow Mac 伴侣服务（窗口级键鼠 + 剪贴板）")
         self.link_check.setChecked(settings.link_enabled)
         self.link_check.setToolTip(
             "监听 TCP 24810，配合 Mac 端原生 Airflow Companion 使用：\n"
-            "在投屏窗口按 F4 接管 Mac 键鼠，再按 F4 或切窗立即释放。")
+            "进入 Mac 控制后全部键鼠交由 Mac，按切换键回到本机。")
 
         self.link_clip_check = QCheckBox("开启 Windows ↔ Mac 双向剪贴板同步")
         self.link_clip_check.setChecked(settings.link_clipboard)
 
-        self.link_swap_check = QCheckBox("互换 Ctrl 与 Command（⌘）键")
-        self.link_swap_check.setChecked(settings.link_swap_ctrl_cmd)
-        self.link_swap_check.setToolTip("勾选后 Windows 的 Ctrl+C / Ctrl+V 会映射为 Mac 的 ⌘C / ⌘V。")
+        self.natural_scroll_check = QCheckBox("滚轮自然滚动（与 Mac 触控板方向一致）")
+        self.natural_scroll_check.setChecked(settings.link_natural_scroll)
+
+        self.keymap_combo = QComboBox()
+        for label, val in LINK_KEYMAP_PRESETS:
+            self.keymap_combo.addItem(label, val)
+        self.keymap_combo.setCurrentIndex(
+            max(0, self.keymap_combo.findData(settings.link_keymap_preset))
+        )
+        self.keymap_combo.setToolTip(
+            "Mac 物理键位：空格旁 Alt→⌘、Win→⌥、Ctrl→⌃（推荐，盲打与 Mac 键盘一致）。")
+
+        self.toggle_key_combo = QComboBox()
+        for label, val in LINK_TOGGLE_KEYS:
+            self.toggle_key_combo.addItem(label, val)
+        self.toggle_key_combo.setCurrentIndex(
+            max(0, self.toggle_key_combo.findData(settings.link_toggle_key))
+        )
+        self.toggle_key_combo.setToolTip("唯一用于在本机与 Mac 代理模式之间来回切换的专属按键。")
 
         self.trigger_combo = QComboBox()
         for label, val in LINK_TRIGGERS:
@@ -258,15 +274,14 @@ class SettingsDialog(QDialog):
         self.trigger_combo.setCurrentIndex(
             max(0, self.trigger_combo.findData(settings.link_capture_trigger))
         )
-        self.trigger_combo.setToolTip("进入 Mac 键鼠控制的方式；无论哪种方式都随时支持 F4 切换。")
+        self.trigger_combo.setToolTip("进入 Mac 键鼠控制的方式；随时可用切换键退出回本机。")
 
-        self.alt_tab_combo = QComboBox()
-        for label, val in LINK_ALT_TAB_MODES:
-            self.alt_tab_combo.addItem(label, val)
-        self.alt_tab_combo.setCurrentIndex(
-            max(0, self.alt_tab_combo.findData(settings.link_alt_tab_mode))
-        )
-        self.alt_tab_combo.setToolTip("控制模式下按 Alt+Tab 的归属；Ctrl+Win+←→ 和 Win+Tab 始终归 Windows。")
+        self.speed_combo = QComboBox()
+        for label, val in LINK_MOUSE_SPEEDS:
+            self.speed_combo.addItem(label, val)
+        idx_spd = self.speed_combo.findData(settings.link_mouse_speed)
+        self.speed_combo.setCurrentIndex(idx_spd if idx_spd >= 0 else 2)
+        self.speed_combo.setToolTip("相对位移灵敏度倍率。")
 
         self.link_status_label = QLabel(
             link_status or f"伴侣端口：{settings.link_port} · 等待 Mac 伴侣连接（连接后按 F4 接管键鼠）"
@@ -326,9 +341,11 @@ class SettingsDialog(QDialog):
 
         kform.addRow("", self.link_check)
         kform.addRow("", self.link_clip_check)
-        kform.addRow("", self.link_swap_check)
+        kform.addRow("", self.natural_scroll_check)
+        kform.addRow("修饰键映射：", self.keymap_combo)
+        kform.addRow("本机/Mac 切换键：", self.toggle_key_combo)
         kform.addRow("接管触发方式：", self.trigger_combo)
-        kform.addRow("Alt+Tab 归属：", self.alt_tab_combo)
+        kform.addRow("鼠标灵敏度：", self.speed_combo)
         kform.addRow("", self.link_status_label)
         kform.addRow("", self.lan_check)
         kform.addRow("", lan_row)
@@ -620,9 +637,11 @@ class SettingsDialog(QDialog):
         self.sound_check.setChecked(d.connect_sound)
         self.link_check.setChecked(d.link_enabled)
         self.link_clip_check.setChecked(d.link_clipboard)
-        self.link_swap_check.setChecked(d.link_swap_ctrl_cmd)
+        self.natural_scroll_check.setChecked(d.link_natural_scroll)
+        self.keymap_combo.setCurrentIndex(max(0, self.keymap_combo.findData(d.link_keymap_preset)))
+        self.toggle_key_combo.setCurrentIndex(max(0, self.toggle_key_combo.findData(d.link_toggle_key)))
         self.trigger_combo.setCurrentIndex(max(0, self.trigger_combo.findData(d.link_capture_trigger)))
-        self.alt_tab_combo.setCurrentIndex(max(0, self.alt_tab_combo.findData(d.link_alt_tab_mode)))
+        self.speed_combo.setCurrentIndex(max(0, self.speed_combo.findData(d.link_mouse_speed)))
         self.kvm_check.setChecked(d.kvm_enabled)
         self.ipv4_check.setChecked(d.force_ipv4)
         self.lan_check.setChecked(d.lan_share)
@@ -662,9 +681,13 @@ class SettingsDialog(QDialog):
         s.connect_sound = self.sound_check.isChecked()
         s.link_enabled = self.link_check.isChecked()
         s.link_clipboard = self.link_clip_check.isChecked()
-        s.link_swap_ctrl_cmd = self.link_swap_check.isChecked()
+        s.link_natural_scroll = self.natural_scroll_check.isChecked()
+        s.link_keymap_preset = self.keymap_combo.currentData() or "mac_physical"
+        s.link_toggle_key = self.toggle_key_combo.currentData() or "F4"
         s.link_capture_trigger = self.trigger_combo.currentData() or "click_and_hotkey"
-        s.link_alt_tab_mode = self.alt_tab_combo.currentData() or "windows"
+        s.link_mouse_speed = float(self.speed_combo.currentData() or 1.0)
+        s.link_swap_ctrl_cmd = self._settings.link_swap_ctrl_cmd
+        s.link_alt_tab_mode = self._settings.link_alt_tab_mode
         s.link_port = self._settings.link_port
         s.link_token = self._settings.link_token
         s.kvm_enabled = self.kvm_check.isChecked()

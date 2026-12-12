@@ -101,10 +101,22 @@ VK_TO_MAC_KEYCODE: dict[int, int] = {
     0xA5: 0x3D,  # RAlt -> ROption
     0x5B: 0x37,  # LWin -> LCommand
     0x5C: 0x36,  # RWin -> RCommand
+    0x91: 0x6B,  # Scroll Lock -> F14
+    0x13: 0x71,  # Pause -> F15
 }
 
+_SHIFT_VKS = (0x10, 0xA0, 0xA1)
 _CTRL_VKS = (0x11, 0xA2, 0xA3)
+_ALT_VKS = (0x12, 0xA4, 0xA5)
 _WIN_VKS = (0x5B, 0x5C)
+
+TOGGLE_KEY_VK: dict[str, int] = {
+    "F4": 0x73,
+    "RCtrl": 0xA3,
+    "RAlt": 0xA5,
+    "ScrollLock": 0x91,
+    "Pause": 0x13,
+}
 
 MODIFIER_MAC_KEYCODES = frozenset({0x36, 0x37, 0x38, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E})
 
@@ -126,14 +138,50 @@ def decode_msg(line: bytes | str) -> dict | None:
         return None
 
 
+def map_vk_and_mods(
+    vk: int, mods: list[str], preset: str = "mac_physical"
+) -> tuple[int | None, list[str]]:
+    """Map Windows VK + modifier list to macOS CGKeyCode + CGEventFlags names."""
+    if preset == "mac_physical":
+        # Physical Mac bottom row: Ctrl->Control, Win->Option, Alt->Command
+        if vk in _ALT_VKS:
+            code: int | None = 0x36 if vk == 0xA5 else 0x37  # Command
+        elif vk in _WIN_VKS:
+            code = 0x3D if vk == 0x5C else 0x3A  # Option
+        elif vk in _CTRL_VKS:
+            code = 0x3E if vk == 0xA3 else 0x3B  # Control
+        else:
+            code = VK_TO_MAC_KEYCODE.get(vk)
+        mod_map = {"alt": "cmd", "cmd": "alt", "ctrl": "ctrl", "shift": "shift"}
+    elif preset == "win_habit":
+        # Windows muscle-memory: Ctrl->Command, Win->Control, Alt->Option
+        if vk in _CTRL_VKS:
+            code = 0x36 if vk == 0xA3 else 0x37  # Command
+        elif vk in _WIN_VKS:
+            code = 0x3E if vk == 0x5C else 0x3B  # Control
+        elif vk in _ALT_VKS:
+            code = 0x3D if vk == 0xA5 else 0x3A  # Option
+        else:
+            code = VK_TO_MAC_KEYCODE.get(vk)
+        mod_map = {"ctrl": "cmd", "cmd": "ctrl", "alt": "alt", "shift": "shift"}
+    else:
+        # passthrough: Win->Command, Alt->Option, Ctrl->Control
+        code = VK_TO_MAC_KEYCODE.get(vk)
+        mod_map = {"ctrl": "ctrl", "alt": "alt", "cmd": "cmd", "shift": "shift"}
+
+    mapped_mods: list[str] = []
+    for m in mods:
+        mm = mod_map.get(m)
+        if mm and mm not in mapped_mods:
+            mapped_mods.append(mm)
+    return code, mapped_mods
+
+
 def map_vk_to_mac(vk: int, swap_ctrl_cmd: bool = False) -> int | None:
     """Map a Windows virtual keycode to a macOS CGKeyCode."""
-    if swap_ctrl_cmd:
-        if vk in _CTRL_VKS:
-            return 0x36 if vk == 0xA3 else 0x37  # Command
-        if vk in _WIN_VKS:
-            return 0x3E if vk == 0x5C else 0x3B  # Control
-    return VK_TO_MAC_KEYCODE.get(vk)
+    preset = "win_habit" if swap_ctrl_cmd else "passthrough"
+    code, _ = map_vk_and_mods(vk, [], preset=preset)
+    return code
 
 
 def normalize_point(

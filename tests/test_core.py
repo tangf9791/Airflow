@@ -595,4 +595,97 @@ def test_swift_and_setup_script_v2110_guards(monkeypatch):
     assert "mouse_delta" in swift
 
 
+def test_quick_chooser_remember_disables_ask_on_connect(monkeypatch):
+    _qapp()
+    monkeypatch.setattr(airflow_main, "save_settings", lambda _s: None)
+    s = config.Settings(
+        ask_on_connect=True,
+        mac_mode="native",
+        connect_sound=False,
+        tray_enabled=False,
+        status_overlay=False,
+        link_enabled=False,
+    )
+    win = airflow_main.ReceiverWindow(s, no_uxplay=True)
+    try:
+        win._client_type = "mac"
+        win._apply_chooser_choice("fullscreen", remember=True)
+        assert win._settings.mac_mode == "fullscreen"
+        assert win._settings.ask_on_connect is False
+    finally:
+        win._shutting_down = True
+        win._link.stop()
+        win._overlay.close()
+        win.close()
+
+
+def test_keymap_presets_and_hook_held_tracking():
+    # mac_physical: Alt->Command, Win->Option, Ctrl->Control
+    assert link_protocol.map_vk_and_mods(0xA4, ["alt"], "mac_physical") == (0x37, ["cmd"])
+    assert link_protocol.map_vk_and_mods(0x5B, ["cmd"], "mac_physical") == (0x3A, ["alt"])
+    assert link_protocol.map_vk_and_mods(0x09, ["ctrl", "alt"], "mac_physical") == (0x30, ["ctrl", "cmd"])
+
+    # win_habit: Ctrl->Command, Win->Control, Alt->Option
+    assert link_protocol.map_vk_and_mods(0xA2, ["ctrl"], "win_habit") == (0x37, ["cmd"])
+    assert link_protocol.map_vk_and_mods(0x43, ["ctrl"], "win_habit") == (0x08, ["cmd"])
+
+    # passthrough: Win->Command, Alt->Option, Ctrl->Control
+    assert link_protocol.map_vk_and_mods(0x5B, ["cmd"], "passthrough") == (0x37, ["cmd"])
+    assert link_protocol.map_vk_and_mods(0xA4, ["alt"], "passthrough") == (0x3A, ["alt"])
+
+    released: list[tuple[int, bool, list[str]]] = []
+    hook = airflow_main.GlobalHotkeyHook(
+        0,
+        key_forward_callback=lambda vk, down, mods: released.append((vk, down, mods)),
+    )
+    hook._held_vks.update({0xA2, 0xA4, 0x09})
+    assert hook._held_mods() == ["ctrl", "alt"]
+    hook.release_all_held()
+    assert hook._held_vks == set()
+    assert {vk for vk, down, _ in released if not down} == {0xA2, 0xA4, 0x09}
+
+
+def test_fractional_delta_and_v2120_config_validation():
+    app = _qapp()
+    srv = airflow_link.AirflowLinkServer()
+    ok, _ = srv.start(port=0, token="445566")
+    assert ok
+
+    cli = socket.create_connection(("127.0.0.1", srv.port), timeout=3.0)
+    try:
+        cli.settimeout(3.0)
+        cli.sendall(link_protocol.encode_msg({
+            "type": "hello", "version": 1, "token": "445566", "deviceName": "Mac",
+        }))
+        f = cli.makefile("rb")
+        assert link_protocol.decode_msg(f.readline())["type"] == "welcome"
+        deadline = time.monotonic() + 2.0
+        while not srv.is_connected and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.02)
+
+        srv._last_delta_flush = time.monotonic()
+        for _ in range(4):
+            srv.send_mouse_delta(0.75, -0.5)
+        srv.send_mouse_button_rel("left", True)
+        m1 = link_protocol.decode_msg(f.readline())
+        assert m1 == {"type": "mouse_delta", "dx": 3, "dy": -2}
+    finally:
+        cli.close()
+        srv.stop()
+
+    s = config.Settings(
+        link_keymap_preset="bad",
+        link_toggle_key="bad",
+        link_mouse_speed=99.0,
+        link_natural_scroll=False,
+    )
+    config._sanitize(s)
+    assert s.link_keymap_preset == "mac_physical"
+    assert s.link_toggle_key == "F4"
+    assert s.link_mouse_speed == 1.0
+    assert s.link_natural_scroll is False
+
+
+
 
