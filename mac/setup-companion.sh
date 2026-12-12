@@ -56,9 +56,11 @@ cat > "$PLIST_PATH" <<EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>2.10.0</string>
+  <string>2.10.1</string>
   <key>LSUIElement</key>
   <true/>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Airflow Companion needs local network access to connect to Airflow on your Windows PC.</string>
 </dict>
 </plist>
 EOF
@@ -74,8 +76,11 @@ EOF
 
 pkill -x AirflowCompanion >/dev/null 2>&1 || true
 xattr -dr com.apple.quarantine "$APP_DIR" >/dev/null 2>&1 || true
+codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
 open "$APP_DIR"
 
 say "安装完成！右上角菜单栏已出现 Airflow 图标。"
-say "首次使用若弹出「辅助功能」授权提示，请在 系统设置 → 隐私与安全性 → 辅助功能 中勾选 Airflow Companion。"
+say "首次使用请注意以下两项权限（系统设置 → 隐私与安全性）："
+say "  1. 「辅助功能」中勾选 Airflow Companion（用于控制鼠标键盘）"
+say "  2. 「本地网络」中允许 Airflow Companion（macOS 15+ 必需，否则无法连上 Windows）"
 say "在 Windows 端按 F4 即可接管/释放 Mac 键鼠，剪贴板已自动双向同步。"

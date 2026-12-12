@@ -49,7 +49,7 @@ from link_protocol import normalize_point
 from netutil import is_lan_ipv4, local_ip
 from settings_dialog import SettingsDialog
 
-APP_VERSION = "2.10.0"
+APP_VERSION = "2.10.1"
 LOG_FILE = Path(tempfile.gettempdir()) / "Airflow.log"
 _MAX_LOG_BYTES = 2 * 1024 * 1024
 
@@ -1056,10 +1056,12 @@ class ReceiverWindow(QWidget):
         self._mac_input_active = False
         self._link_rtt_ms: float | None = None
         self._last_remote_clip = ""
+        self._toast_text = ""
+        self._toast_until = 0.0
         self._chooser = None
         self._kvm_proc: QProcess | None = None
         self._lan = LanShare()
-        self._link = AirflowLinkServer(self)
+        self._link = AirflowLinkServer(self, log_fn=log)
         self._link.connected_changed.connect(self._on_link_connected_changed)
         self._link.clipboard_received.connect(self._on_remote_clipboard_received)
         self._link.rtt_updated.connect(self._on_link_rtt_updated)
@@ -1312,6 +1314,11 @@ class ReceiverWindow(QWidget):
             clip.setText(text)
             log(f"clipboard synced from Mac ({len(text)} chars)")
 
+    def _show_overlay_toast(self, text: str, duration: float = 4.0) -> None:
+        self._toast_text = text
+        self._toast_until = time.monotonic() + duration
+        self._update_overlay()
+
     def _set_mac_capture(self, active: bool, reason: str = "") -> None:
         if active and not self._link.is_connected:
             active = False
@@ -1319,14 +1326,25 @@ class ReceiverWindow(QWidget):
             return
         self._mac_input_active = active
         log(f"mac capture: {active} ({reason or 'toggle'})")
-        self._update_overlay()
+        if reason == "F4":
+            self._show_overlay_toast(
+                "Mac 控制已开启（按 F4 / Alt+Tab 释放）" if active else "已释放 Mac 控制",
+                2.5 if active else 2.0,
+            )
+        else:
+            self._update_overlay()
 
     def _toggle_mac_capture(self) -> None:
+        log(f"F4 toggle capture: connected={self._link.is_connected} active={self._mac_input_active}")
         if not self._link.is_connected:
-            self._status.setText(
-                "Mac 伴侣尚未连接\n"
-                "请在 Mac 上运行 Airflow Companion（设置 → Mac 控制 可复制安装命令）")
+            self._show_overlay_toast(
+                "Mac 伴侣未连接 · 请检查 Mac 顶部 Airflow 图标及「本地网络」权限",
+                5.0,
+            )
             if not self._connected:
+                self._status.setText(
+                    "Mac 伴侣尚未连接\n"
+                    "请在 Mac 上运行 Airflow Companion（设置 → Mac 控制 可复制安装命令）")
                 QTimer.singleShot(4000, self._restore_idle_status)
             return
         self._set_mac_capture(not self._mac_input_active, "F4")
@@ -1965,9 +1983,18 @@ class ReceiverWindow(QWidget):
 
     # ---------- 状态角标 / 鼠标指针 ----------
     def _update_overlay(self) -> None:
+        toast_active = bool(self._toast_text and time.monotonic() < self._toast_until)
+        if self._toast_text and not toast_active:
+            self._toast_text = ""
         if (not self.isVisible() or self._dialog_open
-                or (not self._settings.status_overlay and not self._mac_input_active)):
+                or (not self._settings.status_overlay and not self._mac_input_active and not toast_active)):
             self._overlay.hide()
+            return
+        if toast_active:
+            self._overlay.set_text(self._toast_text)
+            self._overlay.place(self._target_screen())
+            if not self._overlay.isVisible():
+                self._overlay.show()
             return
         if self._mac_input_active and not self._settings.status_overlay:
             rtt = f" · {self._link_rtt_ms:.0f}ms" if self._link_rtt_ms is not None else ""

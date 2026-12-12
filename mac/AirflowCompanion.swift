@@ -20,6 +20,7 @@ enum DisplayChoice: Equatable {
 final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var statusMenuItem: NSMenuItem!
+    private var detailMenuItem: NSMenuItem!
     private var displayMenu: NSMenu!
     private var accessMenuItem: NSMenuItem!
 
@@ -31,6 +32,9 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var reconnectWork: DispatchWorkItem?
     private var isConnected = false
     private var lastRttMs: Int?
+    private var lastErrorText: String = ""
+    private var activeTargetHost: String = ""
+    private let logPath = "/tmp/airflow-companion.log"
 
     private var displayChoice: DisplayChoice = .auto
     private var leftButtonDown = false
@@ -44,12 +48,29 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var lastRemoteClipboard: String = ""
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        try? "".write(toFile: logPath, atomically: true, encoding: .utf8)
         loadConfig()
         parseCliArgs()
+        writeLog("launched host=\(config.host) backup=\(config.backupHost ?? "") port=\(config.port) tokenLen=\(config.token.count)")
         setupStatusBar()
-        promptAccessibilityIfNeeded(prompt: true)
+        let trusted = promptAccessibilityIfNeeded(prompt: true)
+        writeLog("accessibility trusted=\(trusted)")
         startClipboardWatcher()
         connectNext()
+    }
+
+    private func writeLog(_ msg: String) {
+        let df = ISO8601DateFormatter()
+        let line = "[\(df.string(from: Date()))] \(msg)\n"
+        if let handle = FileHandle(forWritingAtPath: logPath) {
+            handle.seekToEndOfFile()
+            if let data = line.data(using: .utf8) {
+                handle.write(data)
+            }
+            handle.closeFile()
+        } else {
+            try? line.write(toFile: logPath, atomically: true, encoding: .utf8)
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -97,6 +118,14 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         statusMenuItem.isEnabled = false
         menu.addItem(statusMenuItem)
 
+        detailMenuItem = NSMenuItem(title: "目标：-", action: nil, keyEquivalent: "")
+        detailMenuItem.isEnabled = false
+        menu.addItem(detailMenuItem)
+
+        let reconnectItem = NSMenuItem(title: "立即重连", action: #selector(reconnectNow), keyEquivalent: "r")
+        reconnectItem.target = self
+        menu.addItem(reconnectItem)
+
         let displayRoot = NSMenuItem(title: "目标显示器", action: nil, keyEquivalent: "")
         displayMenu = NSMenu()
         displayRoot.submenu = displayMenu
@@ -119,6 +148,15 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         rebuildDisplayMenu()
         let trusted = AXIsProcessTrusted()
         accessMenuItem.title = trusted ? "辅助功能权限：已授权 ✓" : "辅助功能权限：未授权（点击授权）"
+        updateDetailText()
+    }
+
+    @objc private func reconnectNow() {
+        writeLog("manual reconnect requested")
+        lastErrorText = ""
+        netQueue.async { [weak self] in
+            self?.connectNext()
+        }
     }
 
     @objc private func checkAccessibility() {
@@ -198,18 +236,29 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
     }
 
+    private func updateDetailText() {
+        let hostText = activeTargetHost.isEmpty ? config.host : activeTargetHost
+        if lastErrorText.isEmpty {
+            detailMenuItem.title = "目标：\(hostText):\(config.port)"
+        } else {
+            detailMenuItem.title = "详情：\(lastErrorText)"
+        }
+    }
+
     private func updateStatusUI() {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             let trusted = AXIsProcessTrusted()
             self.accessMenuItem.title = trusted ? "辅助功能权限：已授权 ✓" : "辅助功能权限：未授权（点击授权）"
+            self.updateDetailText()
             if self.isConnected {
                 let rttText = self.lastRttMs.map { " · \($0)ms" } ?? ""
                 self.statusItem.button?.title = "Airflow ✓"
                 self.statusMenuItem.title = "状态：已连接 Windows\(rttText)"
             } else {
                 self.statusItem.button?.title = "Airflow…"
-                self.statusMenuItem.title = "状态：等待连接 \(self.config.host):\(self.config.port)"
+                let hostText = self.activeTargetHost.isEmpty ? self.config.host : self.activeTargetHost
+                self.statusMenuItem.title = "状态：等待连接 \(hostText):\(self.config.port)"
             }
         }
     }
@@ -226,6 +275,7 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             targetHost = config.host
         }
         useBackupHost.toggle()
+        activeTargetHost = targetHost
 
         let tcpOpts = NWProtocolTCP.Options()
         tcpOpts.noDelay = true
@@ -233,24 +283,38 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         guard let nwPort = NWEndpoint.Port(rawValue: config.port) else { return }
         let conn = NWConnection(host: NWEndpoint.Host(targetHost), port: nwPort, using: params)
         connection = conn
+        writeLog("connecting to \(targetHost):\(config.port)")
 
         conn.stateUpdateHandler = { [weak self, weak conn] state in
             guard let self = self, let conn = conn, self.connection === conn else { return }
             switch state {
+            case .preparing:
+                self.writeLog("state=preparing (\(targetHost))")
             case .ready:
+                self.reconnectWork?.cancel()
                 self.isConnected = true
+                self.lastErrorText = ""
+                self.writeLog("state=ready (\(targetHost))")
                 self.sendHello()
                 self.updateStatusUI()
                 self.receiveLoop(conn)
-            case .waiting(_):
+            case .waiting(let err):
                 self.isConnected = false
-                conn.cancel()
+                self.lastErrorText = "等待网络/权限：\(err.localizedDescription)"
+                self.writeLog("state=waiting (\(targetHost)): \(err)")
                 self.updateStatusUI()
-                self.scheduleReconnect()
-            case .failed(_), .cancelled:
+                // 不立即 cancel，给 macOS 15+ 本地网络弹窗留出授权时间，6 秒未恢复再切换备用地址重连
+                self.scheduleReconnect(delay: 6.0)
+            case .failed(let err):
                 self.isConnected = false
+                self.lastErrorText = "连接失败：\(err.localizedDescription)"
+                self.writeLog("state=failed (\(targetHost)): \(err)")
                 self.updateStatusUI()
-                self.scheduleReconnect()
+                self.scheduleReconnect(delay: 2.0)
+            case .cancelled:
+                self.isConnected = false
+                self.writeLog("state=cancelled (\(targetHost))")
+                self.updateStatusUI()
             default:
                 break
             }
@@ -259,13 +323,13 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         updateStatusUI()
     }
 
-    private func scheduleReconnect() {
+    private func scheduleReconnect(delay: TimeInterval = 2.0) {
         reconnectWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             self?.connectNext()
         }
         reconnectWork = work
-        netQueue.asyncAfter(deadline: .now() + 2.0, execute: work)
+        netQueue.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func sendJSON(_ dict: [String: Any]) {
@@ -315,6 +379,16 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             return
         }
         switch type {
+        case "welcome":
+            writeLog("handshake welcome ok")
+            lastErrorText = ""
+            updateStatusUI()
+        case "error":
+            let reason = (obj["reason"] as? String) ?? "unknown"
+            writeLog("server error: \(reason)")
+            lastErrorText = (reason == "bad_token") ? "配对口令不匹配（请重新运行安装命令）" : "服务端拒绝：\(reason)"
+            isConnected = false
+            updateStatusUI()
         case "ping":
             if let ts = obj["ts"] {
                 sendJSON(["type": "pong", "ts": ts])

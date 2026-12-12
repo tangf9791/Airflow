@@ -512,6 +512,8 @@ def test_companion_script_and_stream_stats(monkeypatch):
     assert "__AIRFLOW_LINK_PORT__" not in sh
     assert "__AIRFLOW_LINK_TOKEN__" not in sh
     assert "__AIRFLOW_PC_HOST__" not in sh
+    assert "NSLocalNetworkUsageDescription" in sh
+    assert "codesign --force --deep --sign -" in sh
 
     swift_src = kvm.mac_asset_text("AirflowCompanion.swift")
     assert swift_src is not None and "AirflowCompanionApp" in swift_src
@@ -522,5 +524,21 @@ def test_companion_script_and_stream_stats(monkeypatch):
     summary = stream_stats.summarize_samples(samples)
     assert "样本数：2 条" in summary
     assert "120.0" in summary
+
+
+def test_f4_toggle_sets_toast_when_disconnected(monkeypatch):
+    _qapp()
+    monkeypatch.setattr(airflow_main, "log", lambda _m: None)
+    s = config.Settings(connect_sound=False, tray_enabled=False, status_overlay=False, link_enabled=False)
+    win = airflow_main.ReceiverWindow(s, no_uxplay=True)
+    try:
+        win._toggle_mac_capture()
+        assert "Mac 伴侣未连接" in win._toast_text
+        assert win._mac_input_active is False
+    finally:
+        win._shutting_down = True
+        win._link.stop()
+        win._overlay.close()
+        win.close()
 
 

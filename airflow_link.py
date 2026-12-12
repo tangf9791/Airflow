@@ -20,8 +20,9 @@ class AirflowLinkServer(QObject):
     clipboard_received = pyqtSignal(str)
     rtt_updated = pyqtSignal(float)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, log_fn=None):
         super().__init__(parent)
+        self._log_fn = log_fn or (lambda _m: None)
         self._lock = threading.Lock()
         self._srv_sock: socket.socket | None = None
         self._client_sock: socket.socket | None = None
@@ -228,6 +229,7 @@ class AirflowLinkServer(QObject):
             self._handle_client(conn, addr[0])
 
     def _handle_client(self, conn: socket.socket, peer_ip: str) -> None:
+        self._log_fn(f"airflow link: accepted TCP from {peer_ip}")
         # Replace any previous client cleanly
         with self._lock:
             old = self._client_sock
@@ -256,7 +258,8 @@ class AirflowLinkServer(QObject):
                     chunk = conn.recv(65536)
                 except socket.timeout:
                     continue
-                except OSError:
+                except OSError as exc:
+                    self._log_fn(f"airflow link: recv error from {peer_ip}: {exc}")
                     break
                 if not chunk:
                     break
@@ -272,6 +275,7 @@ class AirflowLinkServer(QObject):
                     if mtype == "hello":
                         tok = str(msg.get("token") or "").strip()
                         if self._token and tok != self._token:
+                            self._log_fn(f"airflow link: rejected {peer_ip} (bad_token)")
                             try:
                                 conn.sendall(encode_msg({"type": "error", "reason": "bad_token"}))
                             except OSError:
@@ -280,6 +284,7 @@ class AirflowLinkServer(QObject):
                         authed = True
                         dev = str(msg.get("deviceName") or "Mac").strip()
                         label = f"{dev} ({peer_ip})"
+                        self._log_fn(f"airflow link: authenticated {label}")
                         self._set_connected(True, label)
                         try:
                             conn.sendall(encode_msg({

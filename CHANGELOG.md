@@ -1,5 +1,11 @@
 # 更新日志
 
+## v2.10.1
+
+- 修复 macOS 15+ 本地网络权限提示期间 `Airflow Companion` 在 `.waiting` 状态立即取消重试的死循环，`Info.plist` 补齐 `NSLocalNetworkUsageDescription` 并添加临时自签名与 `/tmp/airflow-companion.log` 诊断日志
+- Mac 菜单栏 `Airflow` 新增连接详情、`立即重连` 与服务端配对失败提示
+- Windows 端按 **F4** 在未连接/切换时均通过顶部角标弹出醒目提示（不再被投屏视频遮挡），并在 `Airflow.log` 记录伴侣 TCP 接入与握手日志
+
 ## v2.10.0
 
 - 新增 **Airflow Mac 伴侣（Airflow Link）**：Mac 端原生 Swift 菜单栏应用（无第三方依赖），Windows 投屏窗口按 **F4** 即可窗口级接管/释放 Mac 鼠标、键盘与滚轮（切窗或 `Alt+Tab` 自动释放），并支持 Windows ↔ Mac 双向剪贴板同步
