@@ -3,8 +3,9 @@
 
 from __future__ import annotations
 
-import socket
 import subprocess
+
+from netutil import get_primary_lan_info
 
 
 def _run(cmd: list[str], timeout: int = 12) -> tuple[int, str]:
@@ -16,40 +17,52 @@ def _run(cmd: list[str], timeout: int = 12) -> tuple[int, str]:
         return -1, str(exc)
 
 
-def local_ip() -> str:
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            s.connect(("223.5.5.5", 80))
-            return s.getsockname()[0]
-        finally:
-            s.close()
-    except OSError:
-        return ""
-
-
 def diagnose() -> str:
     lines: list[str] = []
-    ip = local_ip()
-    lines.append(f"本机局域网 IP：{ip or '未获取到（检查网络）'}")
+    info = get_primary_lan_info(refresh=True)
+    ip = info["ip"]
+    adapter = info["adapter"]
+    lines.append(
+        f"本机局域网 IP：{ip or '未获取到（检查网络）'}"
+        + (f"（网卡：{adapter}）" if adapter else "")
+    )
+
+    if adapter:
+        safe_adapter = adapter.replace("'", "''")
+        code, out = _run([
+            "powershell", "-NoProfile", "-Command",
+            f"(Get-NetAdapterBinding -Name '{safe_adapter}' -ComponentID ms_tcpip6).Enabled",
+        ], timeout=15)
+        v6 = "true" in out.lower()
+        lines.append(f"网卡 IPv6 绑定：{adapter} -> {'开启' if v6 else '已关闭 ✓'}")
 
     code, out = _run(["sc", "query", "Bonjour Service"])
+    up = out.upper()
     if code != 0:
         lines.append("Bonjour 服务：未安装（启动 Airflow 时会自动安装）")
-    elif "RUNNING" in out.upper():
+    elif "RUNNING" in up:
         lines.append("Bonjour 服务：运行中 ✓")
+    elif "STOP_PENDING" in up:
+        lines.append("Bonjour 服务：正卡在 STOP_PENDING ⚠（需重启 Airflow 强制清理）")
+    elif "START_PENDING" in up:
+        lines.append("Bonjour 服务：正在启动…")
     else:
-        lines.append("Bonjour 服务：已安装但未运行（重启 Airflow 会自动拉起）")
+        lines.append("Bonjour 服务：已安装但未运行 ⚠（重启 Airflow 会自动拉起）")
 
-    code, out = _run(["netsh", "advfirewall", "firewall", "show", "rule", "name=Airflow uxplay"])
-    if code == 0 and "allow" in out.lower():
+    code, out = _run(["netsh", "advfirewall", "firewall", "show", "rule",
+                      "name=Airflow uxplay", "verbose"])
+    low = out.lower()
+    if code == 0 and ("allow" in low or "允许" in low):
         lines.append("uxplay 防火墙放行：已配置 ✓")
     else:
         lines.append("uxplay 防火墙放行：缺失（重启 Airflow 会自动添加，需点一次 UAC）")
 
-    code, out = _run(["powershell", "-NoProfile", "-Command",
-                      "(Get-NetConnectionProfile | Select-Object -First 1).NetworkCategory"],
-                     timeout=25)
+    ps_profile = (
+        f"(Get-NetConnectionProfile -InterfaceAlias '{adapter.replace(chr(39), chr(39)*2)}').NetworkCategory"
+        if adapter
+        else "(Get-NetConnectionProfile | Select-Object -First 1).NetworkCategory"
+    )
+    code, out = _run(["powershell", "-NoProfile", "-Command", ps_profile], timeout=25)
     cat = out.strip().splitlines()[-1].strip() if out.strip() else "未知"
     lines.append(f"网络类型：{cat}" + (" ✓" if cat.lower() == "private" else "（建议改为“专用网络”）"))
 

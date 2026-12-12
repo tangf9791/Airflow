@@ -9,6 +9,7 @@ import zipfile
 from pathlib import Path
 
 from config import APP_NAME
+from netutil import local_ip
 
 BUNDLE_ZIP_NAME = "deskflow-portable.zip"
 
@@ -97,9 +98,9 @@ PC_HOST_PLACEHOLDER = "__AIRFLOW_PC_HOST__"
 PC_HOST_ASSIGN = 'PC_HOST="' + PC_HOST_PLACEHOLDER + '"'
 
 
-def _fill_pc_ip(text: str) -> str:
+def _fill_pc_ip(text: str, ip: str | None = None) -> str:
     """填入 IP 和 mDNS 主机名（换 IP 后仍可解析）。"""
-    ip = local_ip()
+    ip = local_ip() if ip is None else ip
     if not ip:
         return text
     out = text.replace(PC_IP_ASSIGN, 'PC_IP="' + ip + '"')
@@ -111,20 +112,6 @@ def _fill_pc_ip(text: str) -> str:
     if host:
         out = out.replace(PC_HOST_ASSIGN, 'PC_HOST="' + host + '"')
     return out
-
-
-def local_ip() -> str:
-    """获取本机局域网出口 IP（用于生成 Mac 端脚本）。"""
-    import socket
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            s.connect(("223.5.5.5", 80))
-            return s.getsockname()[0]
-        finally:
-            s.close()
-    except OSError:
-        return ""
 
 
 def mac_template_path() -> Path | None:
@@ -149,9 +136,7 @@ def mac_client_text() -> str | None:
         text = tpl.read_text(encoding="utf-8")
     except OSError:
         return None
-    if not ip:
-        return None
-    return _fill_pc_ip(text)
+    return _fill_pc_ip(text, ip)
 
 
 MAC_INSTALL_NAME = "install.sh"
@@ -173,9 +158,10 @@ def mac_install_text() -> str | None:
         text = tpl.read_text(encoding="utf-8")
     except OSError:
         return None
-    if local_ip() == "":
+    ip = local_ip()
+    if not ip:
         return None
-    return _fill_pc_ip(text)
+    return _fill_pc_ip(text, ip)
 
 
 def generate_mac_client(target: Path) -> tuple[bool, str]:

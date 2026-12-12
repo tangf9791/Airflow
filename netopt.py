@@ -7,7 +7,10 @@ import ctypes
 import re
 import subprocess
 import tempfile
+import time
 from pathlib import Path
+
+from netutil import default_gateway, local_ip, primary_adapter
 
 _TUNING_PS = r"""
 $ErrorActionPreference = "SilentlyContinue"
@@ -20,8 +23,25 @@ Get-NetAdapter | Where-Object { $_.Status -eq "Up" } | ForEach-Object {
         Where-Object { $_.DisplayName -match "Energy|Green|Power Saving|Idle Power|Ultra Low" } |
         ForEach-Object {
             $dn = $_.DisplayName
-            Set-NetAdapterAdvancedProperty -Name $name -DisplayName $dn -DisplayValue "Disabled" -ErrorAction SilentlyContinue
-            $log += ($name + " / " + $dn + " -> Disabled")
+            $rk = $_.RegistryKeyword
+            $ok = $false
+            if ($rk) {
+                $err = $null
+                Set-NetAdapterAdvancedProperty -Name $name -RegistryKeyword $rk -RegistryValue 0 -ErrorAction SilentlyContinue -ErrorVariable err
+                if (-not $err) { $ok = $true }
+            }
+            if (-not $ok) {
+                foreach ($dv in @("Disabled", "已禁用")) {
+                    $err = $null
+                    Set-NetAdapterAdvancedProperty -Name $name -DisplayName $dn -DisplayValue $dv -ErrorAction SilentlyContinue -ErrorVariable err
+                    if (-not $err) { $ok = $true; break }
+                }
+            }
+            if ($ok) {
+                $log += ($name + " / " + $dn + " -> Disabled")
+            } else {
+                $log += ($name + " / " + $dn + " -> Failed")
+            }
         }
 }
 $log | Out-File -FilePath "$env:TEMP\airflow_netopt_result.txt" -Encoding utf8
@@ -64,7 +84,6 @@ def ping_quality(ip: str, count: int = 15) -> dict:
 def _log(msg: str) -> None:
     try:
         from datetime import datetime
-        import tempfile
         p = Path(tempfile.gettempdir()) / "Airflow.log"
         with open(p, "a", encoding="utf-8") as f:
             f.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] net: {msg}\n")
@@ -72,23 +91,13 @@ def _log(msg: str) -> None:
         pass
 
 
-def default_gateway() -> str:
-    code, out = _run(["powershell", "-NoProfile", "-Command",
-                      "(Get-NetRoute -DestinationPrefix 0.0.0.0/0 | "
-                      "Sort-Object RouteMetric | Select-Object -First 1).NextHop"], timeout=25)
-    for line in reversed(out.strip().splitlines()):
-        line = line.strip()
-        if line and line[0].isdigit():
-            return line
-    return ""
-
-
 def arp_v4_for_mac(mac: str) -> str:
     """从 ARP 表按 MAC 找 IPv4；只接受与 PC 同网段（同 /24）的地址，避免误匹配。"""
     if not mac:
         return ""
     norm = mac.replace("-", ":").upper()
-    prefix = local_ip().rsplit(".", 1)[0] + "." if local_ip().count(".") == 3 else ""
+    pc_ip = local_ip()
+    prefix = pc_ip.rsplit(".", 1)[0] + "." if pc_ip.count(".") == 3 else ""
     code, out = _run(["arp", "-a"], timeout=20)
     for line in out.splitlines():
         parts = line.split()
@@ -99,33 +108,15 @@ def arp_v4_for_mac(mac: str) -> str:
     return ""
 
 
-def local_ip() -> str:
-    """PC 的局域网 IPv4。"""
-    import socket
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            s.connect(("223.5.5.5", 80))
-            return s.getsockname()[0]
-        finally:
-            s.close()
-    except OSError:
-        return ""
-
-
-def _is_streaming() -> bool:
-    code, out = _run(["tasklist", "/FI", "IMAGENAME eq uxplay.exe"])
-    return "uxplay.exe" in out.lower()
-
-
-def diagnose_link(mac_ip: str, mac: str = "", count: int = 15) -> dict:
+def diagnose_link(mac_ip: str, mac: str = "", count: int = 15,
+                  streaming: bool = False) -> dict:
     """同时测到路由器（有线基线）与到 Mac（Wi-Fi 段），定位卡顿来源。"""
     gw = default_gateway()
     alt = arp_v4_for_mac(mac) if (":" in mac_ip and mac) else ""
     res = {"gateway_ip": gw,
            "mac_ip": mac_ip,
            "alt": ping_quality(alt, count) if alt else None,
-           "streaming": _is_streaming(),
+           "streaming": streaming,
            "gateway": ping_quality(gw, count) if gw else None,
            "mac": ping_quality(mac_ip, count)}
     g = res["gateway"]
@@ -192,26 +183,40 @@ def _shell32():
     return s
 
 
-def ipv6_enabled(adapter: str = "Ethernet") -> bool:
+def _resolve_adapter(adapter: str = "") -> str:
+    return adapter or primary_adapter() or "Ethernet"
+
+
+def ipv6_enabled(adapter: str = "") -> bool:
+    target = _resolve_adapter(adapter).replace("'", "''")
     code, out = _run(["powershell", "-NoProfile", "-Command",
-                      f"(Get-NetAdapterBinding -Name '{adapter}' -ComponentID ms_tcpip6).Enabled"],
+                      f"(Get-NetAdapterBinding -Name '{target}' -ComponentID ms_tcpip6).Enabled"],
                      timeout=25)
     return "true" in out.lower()
 
 
-def set_ipv6_enabled(enabled: bool, adapter: str = "Ethernet") -> str:
-    """开启/关闭指定网卡的 IPv6（需管理员权限）。"""
+def set_ipv6_enabled(enabled: bool, adapter: str = "") -> str:
+    """开启/关闭指定网卡的 IPv6（需管理员权限），并等待验证结果。"""
+    target = _resolve_adapter(adapter)
+    safe_target = target.replace("'", "''")
     cmd = "Enable-NetAdapterBinding" if enabled else "Disable-NetAdapterBinding"
-    script = f"{cmd} -Name '{adapter}' -ComponentID ms_tcpip6"
+    script = f"{cmd} -Name '{safe_target}' -ComponentID ms_tcpip6"
     try:
         rc = _shell32().ShellExecuteW(None, "runas", "powershell.exe",
                                       f'-NoProfile -Command "{script}"', None, 0)
     except OSError as exc:
         return f"调用失败：{exc}"
-    if rc <= 32:
+    if not rc or int(rc) <= 32:
         return "未执行（可能取消了管理员授权）"
-    _log(f"ipv6 {'enabled' if enabled else 'disabled'} on {adapter}")
-    return f"已{'开启' if enabled else '关闭'} {adapter} 的 IPv6（管理员授权）"
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if ipv6_enabled(target) == enabled:
+            _log(f"ipv6 {'enabled' if enabled else 'disabled'} on {target}")
+            return f"已{'开启' if enabled else '关闭'} {target} 的 IPv6（已验证）"
+        time.sleep(0.3)
+    actual = ipv6_enabled(target)
+    _log(f"ipv6 set {enabled} on {target} -> actual={actual}")
+    return f"已请求修改 {target} 的 IPv6，当前状态：{'开启' if actual else '关闭'}"
 
 
 def apply_tuning() -> str:
@@ -222,15 +227,10 @@ def apply_tuning() -> str:
     except OSError as exc:
         return f"写入脚本失败：{exc}"
     try:
-        shell32 = ctypes.windll.shell32
-        shell32.ShellExecuteW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p,
-                                          ctypes.c_wchar_p, ctypes.c_wchar_p,
-                                          ctypes.c_wchar_p, ctypes.c_int]
-        shell32.ShellExecuteW.restype = ctypes.c_void_p
-        rc = shell32.ShellExecuteW(
+        rc = _shell32().ShellExecuteW(
             None, "runas", "powershell.exe",
             f'-NoProfile -ExecutionPolicy Bypass -File "{script}"', None, 1)
-        if rc <= 32:
+        if not rc or int(rc) <= 32:
             return "未执行（可能取消了管理员授权）"
         return "已请求管理员权限执行，完成后按 F5 重启投屏生效。"
     except OSError as exc:

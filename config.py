@@ -58,6 +58,11 @@ ROTATE_MODES = [
     ("顺时针 90°", "r"),
     ("逆时针 90°", "l"),
 ]
+VIDEO_SINKS = [
+    ("自动（推荐）", "auto"),
+    ("D3D11（低延迟）", "d3d11videosink"),
+    ("D3D12", "d3d12videosink"),
+]
 _VALID = {
     "video_size": {v for _, v in VIDEO_SIZES},
     "video_quality": {v for _, v in VIDEO_QUALITIES},
@@ -66,6 +71,7 @@ _VALID = {
     "rotate_mode": {v for _, v in ROTATE_MODES},
     "ipad_mode": {v for _, v in PRESENT_MODES},
     "mac_mode": {v for _, v in PRESENT_MODES},
+    "video_sink": {v for _, v in VIDEO_SINKS},
 }
 
 
@@ -95,8 +101,8 @@ class Settings:
     connect_sound: bool = True         # 客户端连上时播放提示音
     remember_window: bool = True       # 记住窗口模式的位置/大小
     window_rect: list = field(default_factory=lambda: [80, 80, 1280, 720])
-    ipad_mode: str = "fullscreen"      # iPad 连接时的呈现方式：fullscreen | native
-    mac_mode: str = "native"           # Mac 连接时的呈现方式：fullscreen | native
+    ipad_mode: str = "fullscreen"      # iPad 连接时的呈现方式：fullscreen | fit | native
+    mac_mode: str = "native"           # Mac 连接时的呈现方式：fullscreen | fit | native
     ask_on_connect: bool = False       # 客户端连接时弹出快速选择窗口
     last_ip: str = ""                  # 上次运行时的局域网 IP（用于检测变化）
     last_client_ip: str = ""           # 上次连接的 iPad/Mac 地址（网络质量测量用）
@@ -166,17 +172,23 @@ def _cleanup_old_autostart() -> None:
 
 def _sanitize(s: Settings) -> Settings:
     """把手工编辑/旧版本配置文件里的非法值收敛到默认值。"""
+    from netutil import is_lan_ipv4
+
+    s.device_name = (s.device_name or "").strip()[:63] or "iPad-Screen"
     for name, allowed in _VALID.items():
         if getattr(s, name) not in allowed:
             setattr(s, name, getattr(Settings(), name))
-    if not isinstance(s.fps, int) or s.fps not in (30, 60, 90, 120):
+    if not isinstance(s.fps, int) or isinstance(s.fps, bool) or s.fps not in (30, 60, 90, 120):
         s.fps = 60
-    if not isinstance(s.monitor_index, int) or s.monitor_index < 0:
+    if not isinstance(s.monitor_index, int) or isinstance(s.monitor_index, bool) or s.monitor_index < 0:
         s.monitor_index = 0
     rect = s.window_rect
     if not (isinstance(rect, list) and len(rect) == 4
-            and all(isinstance(v, int) for v in rect) and rect[2] > 200 and rect[3] > 150):
+            and all(isinstance(v, int) and not isinstance(v, bool) for v in rect)
+            and rect[2] > 200 and rect[3] > 150):
         s.window_rect = [80, 80, 1280, 720]
+    if s.last_ip and not is_lan_ipv4(s.last_ip):
+        s.last_ip = ""
     return s
 
 
@@ -190,7 +202,14 @@ def load_settings() -> Settings:
         for f in fields(Settings):
             if f.name in data and f.name != "auto_start":
                 val = data[f.name]
-                if isinstance(val, type(getattr(s, f.name))):
+                cur = getattr(s, f.name)
+                if isinstance(cur, bool):
+                    if isinstance(val, bool):
+                        setattr(s, f.name, val)
+                elif isinstance(cur, int):
+                    if isinstance(val, int) and not isinstance(val, bool):
+                        setattr(s, f.name, val)
+                elif isinstance(val, type(cur)):
                     setattr(s, f.name, val)
     except (OSError, ValueError):
         pass

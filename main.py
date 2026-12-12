@@ -8,7 +8,7 @@
   * 按 ESC / Q（全局热键，任何窗口聚焦时都有效）立即安全终止 uxplay 并退出；
   * 捕获窗口关闭事件（Alt+F4），退出时保证 uxplay 进程被清理干净。
 
-设置保存在 %APPDATA%\\iPadScreenReceiver\\config.json；环境变量可临时覆盖。
+设置保存在 %APPDATA%\\Airflow\\config.json；环境变量可临时覆盖。
 
 用法：
   python main.py                 # 内嵌模式（默认）
@@ -43,20 +43,25 @@ from PyQt6.QtWidgets import (
 from config import APP_NAME, Settings, load_settings, save_settings, set_autostart
 from kvm import extract_portable, portable_dir, resolve_deskflow
 from lanshare import LanShare
+from netutil import is_lan_ipv4, local_ip
 from settings_dialog import SettingsDialog
 
-APP_VERSION = "2.8.9"
+APP_VERSION = "2.9.0"
 LOG_FILE = Path(tempfile.gettempdir()) / "Airflow.log"
 
 VK_F1 = 0x70
 VK_F2 = 0x71
 VK_F3 = 0x72
 VK_F5 = 0x74
+VK_CONTROL = 0x11
+VK_MENU = 0x12
+VK_LWIN = 0x5B
+VK_RWIN = 0x5C
 IDC_ARROW = 32512
 
 
 def log(msg: str) -> None:
-    r"""极简日志，便于排查（%TEMP%\iPadScreenReceiver.log）。"""
+    r"""极简日志，便于排查（%TEMP%\Airflow.log）。"""
     try:
         with open(LOG_FILE, "a", encoding="utf-8") as f:
             f.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}\n")
@@ -71,19 +76,6 @@ def runtime_dir() -> Path:
     """固定运行目录（LOCALAPPDATA/Airflow），避免每次运行都换临时路径。"""
     base = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
     return base
-
-
-def local_ip() -> str:
-    import socket
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            s.connect(("223.5.5.5", 80))
-            return s.getsockname()[0]
-        finally:
-            s.close()
-    except OSError:
-        return ""
 
 
 def ensure_uxplay_runtime() -> Path | None:
@@ -128,11 +120,31 @@ def kill_orphan_uxplay() -> None:
         pass
 
 
+def _parse_firewall_rule_ok(output: str, exe_path: str) -> bool:
+    """解析 netsh show rule verbose 输出，判断放行规则是否启用且指向目标 exe。"""
+    if not output or not exe_path:
+        return False
+    text = output.lower()
+    if exe_path.lower() not in text:
+        return False
+    if "allow" not in text and "允许" not in text:
+        return False
+    for line in text.splitlines():
+        if ":" in line:
+            key, val = line.split(":", 1)
+            k = key.strip()
+            v = val.strip()
+            if k in ("enabled", "已启用") and v in ("no", "否"):
+                return False
+    return True
+
+
 def _firewall_rule_ok(exe: Path) -> bool:
     """检查放行规则是否已存在且指向当前 exe。"""
     try:
         res = subprocess.run(
-            ["netsh", "advfirewall", "firewall", "show", "rule", f"name={FIREWALL_RULE}"],
+            ["netsh", "advfirewall", "firewall", "show", "rule",
+             f"name={FIREWALL_RULE}", "verbose"],
             capture_output=True, text=True, timeout=20,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
@@ -140,8 +152,7 @@ def _firewall_rule_ok(exe: Path) -> bool:
         return False
     if res.returncode != 0:
         return False
-    text = (res.stdout or "").lower()
-    return str(exe).lower() in text and "allow" in text
+    return _parse_firewall_rule_ok(res.stdout or "", str(exe))
 
 
 def ensure_firewall_rule(exe: Path) -> None:
@@ -158,44 +169,101 @@ def ensure_firewall_rule(exe: Path) -> None:
         log(f"firewall: 调用失败 {exc}")
 
 
-def restart_bonjour() -> None:
-    """重启 Bonjour 服务（需管理员），清除 IP 变化后残留的 mDNS 注册。"""
+def _bonjour_state() -> str:
+    """查询 Bonjour Service 状态：MISSING | RUNNING | STOP_PENDING | START_PENDING | STOPPED | UNKNOWN。"""
+    try:
+        res = subprocess.run(
+            ["sc", "query", "Bonjour Service"],
+            capture_output=True, text=True, timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "UNKNOWN"
+    if res.returncode != 0:
+        return "MISSING"
+    out = (res.stdout or "").upper()
+    for state in ("STOP_PENDING", "START_PENDING", "RUNNING", "STOPPED"):
+        if state in out:
+            return state
+    return "UNKNOWN"
+
+
+def _wait_bonjour_running(timeout: float = 12.0) -> bool:
+    """轮询等待 Bonjour Service 进入 RUNNING 状态。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _bonjour_state() == "RUNNING":
+            return True
+        app = QApplication.instance()
+        if app is not None:
+            app.processEvents()
+        time.sleep(0.4)
+    return _bonjour_state() == "RUNNING"
+
+
+def restart_bonjour() -> bool:
+    """重启 Bonjour 服务（需管理员），清除 IP 变化后残留的 mDNS 注册并等待就绪。"""
     log("bonjour: 重启服务以刷新 mDNS 注册")
     try:
-        shell32.ShellExecuteW(None, "runas", "cmd.exe",
-                              '/c net stop "Bonjour Service" & net start "Bonjour Service"',
-                              None, 0)
+        rc = shell32.ShellExecuteW(
+            None, "runas", "cmd.exe",
+            '/c net stop "Bonjour Service" /y & taskkill /IM mDNSResponder.exe /F >nul 2>&1 & net start "Bonjour Service"',
+            None, 0,
+        )
+        if not rc or int(rc) <= 32:
+            log(f"bonjour: 重启授权失败 rc={rc}")
+            return False
     except OSError as exc:
         log(f"bonjour: 重启失败 {exc}")
+        return False
+    ok = _wait_bonjour_running(15.0)
+    log(f"bonjour: 重启后状态={_bonjour_state()} (ok={ok})")
+    return ok
 
 
-def ensure_bonjour_running() -> None:
-    """Bonjour 服务若存在但未运行，尝试启动（IP 变化后 mDNS 需要它）。"""
+def ensure_bonjour_running() -> bool:
+    """Bonjour 服务若存在但未运行，尝试启动并等待其进入 RUNNING。"""
+    state = _bonjour_state()
+    if state == "RUNNING":
+        return True
+    if state == "MISSING":
+        return False  # 未安装，交给 Bonjour 自动安装流程
+    if state in ("START_PENDING", "STOP_PENDING"):
+        log(f"bonjour: 当前状态 {state}，等待过渡完成")
+        if _wait_bonjour_running(6.0):
+            return True
+        state = _bonjour_state()
+    log(f"bonjour: 服务未运行（{state}），尝试启动")
+    if state == "STOP_PENDING":
+        try:
+            rc = shell32.ShellExecuteW(
+                None, "runas", "cmd.exe",
+                '/c taskkill /IM mDNSResponder.exe /F >nul 2>&1 & sc start "Bonjour Service"',
+                None, 0,
+            )
+            if rc and int(rc) > 32:
+                return _wait_bonjour_running(10.0)
+        except OSError as exc:
+            log(f"bonjour: 强启失败 {exc}")
+        return False
     try:
-        res = subprocess.run(["sc", "query", "Bonjour Service"],
-                             capture_output=True, text=True, timeout=15,
-                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except (OSError, subprocess.SubprocessError):
-        return
-    if res.returncode != 0:
-        return  # 未安装，交给 Bonjour 自动安装流程
-    if "RUNNING" in (res.stdout or "").upper():
-        return
-    log("bonjour: 服务未运行，尝试启动")
-    try:
-        subprocess.run(["sc", "start", "Bonjour Service"], capture_output=True, timeout=30,
-                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        subprocess.run(
+            ["sc", "start", "Bonjour Service"], capture_output=True, timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
     except (OSError, subprocess.SubprocessError):
         pass
+    if _wait_bonjour_running(4.0):
+        return True
     try:
-        res2 = subprocess.run(["sc", "query", "Bonjour Service"],
-                              capture_output=True, text=True, timeout=15,
-                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        if "RUNNING" not in (res2.stdout or "").upper():
-            shell32.ShellExecuteW(None, "runas", "cmd.exe",
-                                  '/c sc start "Bonjour Service"', None, 0)
-    except (OSError, subprocess.SubprocessError):
-        pass
+        rc = shell32.ShellExecuteW(
+            None, "runas", "cmd.exe", '/c sc start "Bonjour Service"', None, 0,
+        )
+        if rc and int(rc) > 32:
+            return _wait_bonjour_running(10.0)
+    except OSError as exc:
+        log(f"bonjour: 提权启动失败 {exc}")
+    return _bonjour_state() == "RUNNING"
 
 
 def resolve_uxplay() -> Path | None:
@@ -290,7 +358,7 @@ def install_bonjour() -> bool:
     log(f"bonjour: installing from {msi}")
     args = f'/i "{msi}" /passive /norestart'
     rc = shell32.ShellExecuteW(None, "runas", "msiexec.exe", args, None, 1)
-    if rc <= 32:
+    if not rc or int(rc) <= 32:
         log(f"bonjour: launch failed rc={rc}（用户取消或权限不足）")
         return False
     deadline = time.monotonic() + 240
@@ -363,6 +431,8 @@ shell32.ShellExecuteW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCW
 shell32.ShellExecuteW.restype = ctypes.c_void_p
 user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
 user32.GetCursorPos.restype = wintypes.BOOL
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = ctypes.c_short
 user32.SetCursor.argtypes = [ctypes.c_void_p]
 user32.SetCursor.restype = ctypes.c_void_p
 user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
@@ -503,19 +573,27 @@ class GlobalHotkeyHook:
         避免劫持其它应用里的 ESC / Q / F1 按键。"""
         fg = user32.GetForegroundWindow()
         if not fg:
-            return True  # 拿不到前台窗口时保守放行
+            return False
         if fg == self._target_hwnd:
             return True
         wpid = wintypes.DWORD()
         user32.GetWindowThreadProcessId(fg, ctypes.byref(wpid))
         return wpid.value == self._uxplay_pid_fn()
 
+    @staticmethod
+    def _has_modifier() -> bool:
+        """忽略带有 Ctrl / Alt / Win 修饰键的组合键（如 Ctrl+Q、Alt+F4）。"""
+        return any(
+            user32.GetAsyncKeyState(vk) & 0x8000
+            for vk in (VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN)
+        )
+
     def _callback(self, n_code, w_param, l_param):
         if n_code == 0 and w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
             if self._dialog_check():
                 # 设置对话框打开时，把按键让给对话框处理（如 ESC 关闭对话框）
                 return user32.CallNextHookEx(self._handle, n_code, w_param, l_param)
-            if self._is_foreground_ours():
+            if not self._has_modifier() and self._is_foreground_ours():
                 info = ctypes.cast(l_param, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
                 if info.vkCode == VK_F1 and self._settings_callback:
                     # 只置标志位，由主循环异步打开设置，避免在钩子回调里直接操作 Qt
@@ -549,6 +627,42 @@ class GlobalHotkeyHook:
         if self._handle:
             user32.UnhookWindowsHookEx(self._handle)
             self._handle = None
+
+
+def _classify_uxplay_event(data: str) -> dict:
+    """解析 uxplay 日志输出片段，提取设备信息、连接/断开与 mDNS 错误事件。"""
+    evt: dict = {
+        "mac": "",
+        "ip": "",
+        "model": "",
+        "connected": False,
+        "disconnected": False,
+        "dnssd_failed": False,
+    }
+    if not data:
+        return evt
+    mo_mac = re.search(r"deviceID\s*=\s*([0-9A-Fa-f:]{17})", data)
+    if mo_mac:
+        evt["mac"] = mo_mac.group(1).upper()
+    mo_ip = re.search(r"Remote:\s*([0-9a-fA-F:.]+)", data)
+    if mo_ip:
+        evt["ip"] = mo_ip.group(1)
+    if "connection request from" in data:
+        evt["connected"] = True
+        mo = re.search(r"connection request from .*?\(([^)]+)\)", data)
+        if mo:
+            evt["model"] = mo.group(1)
+    if "Begin streaming" in data:
+        evt["connected"] = True
+    if ("dnssd_register_raop failed" in data
+            or "dnssd_register_airplay failed" in data):
+        evt["dnssd_failed"] = True
+    if ("Connection closed" in data
+            or "raop_rtp_mirror->running is no longer true" in data
+            or "Output window was closed" in data
+            or "raop_rtp_mirror stopped" in data):
+        evt["disconnected"] = True
+    return evt
 
 
 # ================= 快速选择窗口 =================
@@ -861,13 +975,13 @@ class ReceiverWindow(QWidget):
         exe = ensure_uxplay_runtime()
         if exe is not None:
             ensure_firewall_rule(exe)
-        ensure_bonjour_running()
-        ip = local_ip()
+        self._bonjour_ok = ensure_bonjour_running()
+        ip = local_ip(refresh=True)
         if ip:
             old = self._settings.last_ip
-            if old and old != ip:
+            if old and is_lan_ipv4(old) and old != ip:
                 log(f"network: IP 变化 {old} -> {ip}")
-                restart_bonjour()
+                self._bonjour_ok = restart_bonjour()
                 self._status.setText(
                     f"本机 IP 已变化：{old} → {ip}\n\n"
                     f"Mac 如果搜不到本机，请按 F5 重启投屏服务")
@@ -1022,6 +1136,7 @@ class ReceiverWindow(QWidget):
                 uxplay_path=str(resolve_uxplay() or ""),
                 log_file=str(LOG_FILE),
                 lan_url=self._lan.url() if self._lan.running else "",
+                is_streaming=self._connected,
             )
             if dlg.exec():
                 new = dlg.result_settings()
@@ -1066,10 +1181,8 @@ class ReceiverWindow(QWidget):
                 if old.lan_share != new.lan_share or old.kvm_enabled != new.kvm_enabled:
                     self._ensure_lan_share()
                 self._update_lan_ui()
-                self._status.setText(
-                    f"等待 iPad 投屏连接…\n"
-                    f"设备名：{new.device_name}\n\n"
-                    f"按 F1 设置 · F5 重启投屏 · 按 ESC 或 Q 退出")
+                if not self._connected:
+                    self._restore_idle_status()
                 self._apply_display_mode()
                 self._update_overlay()
                 if old.ipad_mode != new.ipad_mode or old.mac_mode != new.mac_mode:
@@ -1112,7 +1225,7 @@ class ReceiverWindow(QWidget):
         self._chooser.ask(
             f"检测到 {kind} 已连接 · 本次如何在 PC 上显示？",
             "镜像/扩展由 Mac 端决定，这里只决定 PC 端怎么呈现画面。\n"
-            "点击按钮，或按 1 = 全屏镜像，2 = 扩展屏，回车 = 保持默认",
+            "点击按钮，或按 1 = 全屏镜像，2 = 等比缩放，3 = 扩展屏 (1:1)，回车 = 保持默认",
             self._target_screen(),
         )
 
@@ -1186,6 +1299,9 @@ class ReceiverWindow(QWidget):
         return None
 
     def _try_embed(self) -> None:
+        if self._child_hwnd and not user32.IsWindow(self._child_hwnd):
+            self._on_client_disconnected()
+            return
         proc = self._proc
         if not proc or proc.state() == QProcess.ProcessState.NotRunning:
             return
@@ -1196,10 +1312,10 @@ class ReceiverWindow(QWidget):
         if not target:
             return  # 窗口还没出现，继续轮询
         if target != self._child_hwnd:
-            # 重挂载前记录来流分辨率（d3d11videosink 窗口尺寸 = 视频尺寸）
+            # 重挂载前记录来流分辨率（使用客户区尺寸，避免把窗口边框算进去）
             rect = wintypes.RECT()
-            if user32.GetWindowRect(target, ctypes.byref(rect)):
-                w, h = rect.right - rect.left, rect.bottom - rect.top
+            if user32.GetClientRect(target, ctypes.byref(rect)):
+                w, h = rect.right, rect.bottom
                 if w > 1 and h > 1:
                     self._stream_size = (w, h)
             embed_sdl_window(target, int(self.winId()))
@@ -1269,36 +1385,55 @@ class ReceiverWindow(QWidget):
         event.accept()
 
     # ---------- uxplay 进程回调 ----------
+    def _on_client_disconnected(self) -> None:
+        """客户端停止投屏或视频窗口关闭时，回收状态并回到等待页。"""
+        if not self._connected and not self._child_hwnd:
+            return
+        log("client disconnected")
+        self._connected = False
+        self._connected_at = None
+        self._client_type = "other"
+        self._stream_size = None
+        self._child_hwnd = 0
+        if self._chooser is not None:
+            self._chooser.hide()
+        self._restore_idle_status()
+        self._status.show()
+        self._update_lan_ui()
+        self._update_overlay()
+
     def _on_uxplay_output(self, proc) -> None:
         data = bytes(proc.readAllStandardOutput()).decode("utf-8", "replace").strip()
         if not data:
             return
         log("uxplay: " + data)
-        mo_mac = re.search(r"deviceID\s*=\s*([0-9A-Fa-f:]{17})", data)
-        if mo_mac:
-            mac = mo_mac.group(1).upper()
-            if mac != self._settings.last_client_mac:
-                self._settings.last_client_mac = mac
-                save_settings(self._settings)
-                log(f"client mac: {mac}")
-        mo_ip = re.search(r"Remote:\s*([0-9a-fA-F:.]+)", data)
-        if mo_ip:
-            ip = mo_ip.group(1)
-            if ip != self._settings.last_client_ip:
-                self._settings.last_client_ip = ip
-                save_settings(self._settings)
-                log(f"client address: {ip}")
-        if "connection request from" in data:
-            mo = re.search(r"connection request from .*?\(([^)]+)\)", data)
-            if mo:
-                self._on_client_connected(mo.group(1))
-        if not self._connected and ("Begin streaming" in data
-                                    or "connection request from" in data):
+        evt = _classify_uxplay_event(data)
+        if evt["mac"] and evt["mac"] != self._settings.last_client_mac:
+            self._settings.last_client_mac = evt["mac"]
+            save_settings(self._settings)
+            log(f"client mac: {evt['mac']}")
+        if evt["ip"] and evt["ip"] != self._settings.last_client_ip:
+            self._settings.last_client_ip = evt["ip"]
+            save_settings(self._settings)
+            log(f"client address: {evt['ip']}")
+        if evt["dnssd_failed"]:
+            self._bonjour_ok = False
+            log("bonjour: dnssd register failed")
+            if not self._connected:
+                self._status.setText(
+                    "⚠ AirPlay 广播注册失败（Bonjour 服务未运行）\n"
+                    "请确认 Bonjour Service 已启动，然后按 F5 重启投屏")
+                self._status.show()
+        if evt["model"]:
+            self._on_client_connected(evt["model"])
+        if not self._connected and evt["connected"]:
             self._connected = True
             self._connected_at = datetime.now()
             log("client connected")
             if self._settings.connect_sound:
                 self._play_connect_sound()
+        if evt["disconnected"] and self._connected:
+            self._on_client_disconnected()
 
     def _on_uxplay_error(self, error, proc) -> None:
         log(f"uxplay error: {error}")

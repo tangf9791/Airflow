@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PyQt6.QtCore import QProcess, Qt
+from PyQt6.QtCore import QProcess, Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
@@ -15,7 +15,7 @@ from PyQt6.QtWidgets import (
 
 from config import (
     APP_NAME, DISPLAY_MODES, FLIP_MODES, FPS_OPTIONS, PRESENT_MODES,
-    ROTATE_MODES, VIDEO_QUALITIES, VIDEO_SIZES, Settings,
+    ROTATE_MODES, VIDEO_QUALITIES, VIDEO_SINKS, VIDEO_SIZES, Settings,
 )
 
 _DARK_QSS = """
@@ -42,9 +42,30 @@ QToolTip { background-color: #2d2d2d; color: #e0e0e0; border: 1px solid #555; }
 """
 
 
+_ACTIVE_TASKS: set["_BgTask"] = set()
+
+
+class _BgTask(QThread):
+    """后台任务线程（避免网络测速/诊断阻塞设置界面）。"""
+
+    done = pyqtSignal(object)
+
+    def __init__(self, fn):
+        super().__init__(None)
+        self._fn = fn
+
+    def run(self) -> None:
+        try:
+            res = self._fn()
+        except Exception as exc:  # noqa: BLE001
+            res = exc
+        self.done.emit(res)
+
+
 class SettingsDialog(QDialog):
     def __init__(self, settings: Settings, parent=None, *, version: str = "",
-                 uxplay_path: str = "", log_file: str = "", lan_url: str = ""):
+                 uxplay_path: str = "", log_file: str = "", lan_url: str = "",
+                 is_streaming: bool = False):
         super().__init__(parent)
         self.setWindowTitle(f"{APP_NAME} · 设置")
         self.setModal(True)
@@ -52,6 +73,8 @@ class SettingsDialog(QDialog):
         self.setStyleSheet(_DARK_QSS)
         self._settings = settings
         self._deskflow_path = settings.deskflow_path
+        self._is_streaming = is_streaming
+        self._closed = False
 
         tabs = QTabWidget(self)
 
@@ -109,26 +132,12 @@ class SettingsDialog(QDialog):
         self.rotate_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.rotate_combo.setToolTip("画面旋转 90°（-r R|L）。")
 
-        preset_row = QHBoxLayout()
-        smooth_btn = QPushButton("流畅优先 1080p / 60")
-        smooth_btn.setToolTip("Wi-Fi 投屏最稳的组合：1080p、60 帧、H.264。")
-        smooth_btn.clicked.connect(lambda: self._apply_preset("1920x1080", 60, "standard"))
-        sharp_btn = QPushButton("清晰优先 1440p / 60")
-        sharp_btn.setToolTip("画面更清楚，带宽更高；网络好时用。")
-        sharp_btn.clicked.connect(lambda: self._apply_preset("2560x1440", 60, "high"))
-        preset_row.addWidget(smooth_btn)
-        preset_row.addWidget(sharp_btn)
-        preset_row.addStretch(1)
-
         self.sink_combo = QComboBox()
-        for label, val in (("自动（推荐）", "auto"),
-                           ("D3D11（低延迟）", "d3d11videosink"),
-                           ("D3D12", "d3d12videosink")):
+        for label, val in VIDEO_SINKS:
             self.sink_combo.addItem(label, val)
         self.sink_combo.setCurrentIndex(max(0, self.sink_combo.findData(settings.video_sink)))
         self.sink_combo.setToolTip("视频渲染器；默认自动。若画面异常可手动切换。")
 
-        vform.addRow("画质预设：", preset_row)
         vform.addRow("视频尺寸：", self.size_combo)
         vform.addRow("视频画质：", self.quality_combo)
         vform.addRow("帧率：", self.fps_combo)
@@ -318,9 +327,9 @@ class SettingsDialog(QDialog):
         about.setStyleSheet("color:#999; font-size:12px;")
         about.setWordWrap(True)
 
-        net_btn = QPushButton("测网络质量（到 Mac）")
-        net_btn.setToolTip("ping 上次连接的 Mac，显示延迟 / 抖动 / 丢包，判断卡顿是否来自 Wi-Fi。")
-        net_btn.clicked.connect(self._test_network)
+        self._net_btn = QPushButton("测网络质量（到 Mac）")
+        self._net_btn.setToolTip("ping 上次连接的 Mac，显示延迟 / 抖动 / 丢包，判断卡顿是否来自 Wi-Fi。")
+        self._net_btn.clicked.connect(self._test_network)
         tune_btn = QPushButton("网络优化（需管理员）")
         tune_btn.setToolTip("关闭网卡节能、解除 Windows 网络限流；执行后按 F5 重启投屏。")
         tune_btn.clicked.connect(self._apply_net_tuning)
@@ -331,9 +340,9 @@ class SettingsDialog(QDialog):
             "运营商 IPv6 前缀频繁变化时，Mac 可能搜不到或连不上投屏。\n"
             "开启后会关闭以太网的 IPv6（需管理员授权），强制走 IPv4。")
 
-        diag_btn = QPushButton("网络诊断")
-        diag_btn.setToolTip("检查 IP / Bonjour / 防火墙 / 进程，排查 iPad、Mac 搜不到本机的问题。")
-        diag_btn.clicked.connect(self._diagnose)
+        self._diag_btn = QPushButton("网络诊断")
+        self._diag_btn.setToolTip("检查 IP / Bonjour / 防火墙 / 进程，排查 iPad、Mac 搜不到本机的问题。")
+        self._diag_btn.clicked.connect(self._diagnose)
 
         gform.addRow("设备名称：", self.name_edit)
         gform.addRow("", self.autostart_check)
@@ -342,9 +351,9 @@ class SettingsDialog(QDialog):
         gform.addRow("", self.minimize_check)
         gform.addRow("", self.sound_check)
         net_row = QHBoxLayout()
-        net_row.addWidget(net_btn)
+        net_row.addWidget(self._net_btn)
         net_row.addWidget(tune_btn)
-        net_row.addWidget(diag_btn)
+        net_row.addWidget(self._diag_btn)
         net_row.addStretch(1)
 
         gform.addRow("", about)
@@ -374,10 +383,29 @@ class SettingsDialog(QDialog):
         root.addLayout(btn_row)
 
     # ---------------- 交互逻辑 ----------------
-    def _apply_preset(self, size: str, fps: int, quality: str) -> None:
-        self.size_combo.setCurrentIndex(self.size_combo.findData(size))
-        self.fps_combo.setCurrentIndex(self.fps_combo.findData(fps))
-        self.quality_combo.setCurrentIndex(self.quality_combo.findData(quality))
+    def done(self, result: int) -> None:
+        self._closed = True
+        super().done(result)
+
+    def _run_bg(self, btn: QPushButton, busy_text: str, fn, on_done) -> None:
+        idle_text = btn.text()
+        btn.setEnabled(False)
+        btn.setText(busy_text)
+        task = _BgTask(fn)
+        _ACTIVE_TASKS.add(task)
+
+        def _finish(res) -> None:
+            _ACTIVE_TASKS.discard(task)
+            task.wait(1000)
+            task.deleteLater()
+            if self._closed:
+                return
+            btn.setEnabled(True)
+            btn.setText(idle_text)
+            on_done(res)
+
+        task.done.connect(_finish)
+        task.start()
 
     def _on_size_changed(self, _idx: int) -> None:
         # 选 4K 时自动切换到高画质（H.265）
@@ -390,6 +418,8 @@ class SettingsDialog(QDialog):
     @staticmethod
     def _deskflow_status(settings: Settings) -> str:
         from kvm import find_bundle_zip, installed_exe, portable_exe
+        if settings.deskflow_path and Path(settings.deskflow_path).is_file():
+            return f"Deskflow：自定义路径（{settings.deskflow_path}）"
         if installed_exe() is not None:
             return f"Deskflow：系统已安装（{installed_exe()}）"
         if portable_exe() is not None:
@@ -429,8 +459,18 @@ class SettingsDialog(QDialog):
                 self, "网络质量",
                 "还没有记录到 Mac 的地址。\n先让 Mac 连接一次投屏，再回来测。")
             return
-        d = netopt.diagnose_link(ip, self._settings.last_client_mac)
-        QMessageBox.information(self, "网络质量（路由器 vs Mac）", netopt.format_link(d))
+        mac = self._settings.last_client_mac
+        streaming = self._is_streaming
+
+        def _work():
+            d = netopt.diagnose_link(ip, mac, streaming=streaming)
+            return netopt.format_link(d)
+
+        def _show(res) -> None:
+            text = f"测量失败：{res}" if isinstance(res, Exception) else str(res)
+            QMessageBox.information(self, "网络质量（路由器 vs Mac）", text)
+
+        self._run_bg(self._net_btn, "测量中…", _work, _show)
 
     def _apply_net_tuning(self) -> None:
         import netopt
@@ -442,12 +482,13 @@ class SettingsDialog(QDialog):
         QMessageBox.information(self, "网络优化", netopt.apply_tuning())
 
     def _diagnose(self) -> None:
-        try:
-            import netdiag
-            text = netdiag.diagnose()
-        except Exception as exc:  # noqa: BLE001
-            text = f"诊断失败：{exc}"
-        QMessageBox.information(self, "网络诊断", text)
+        import netdiag
+
+        def _show(res) -> None:
+            text = f"诊断失败：{res}" if isinstance(res, Exception) else str(res)
+            QMessageBox.information(self, "网络诊断", text)
+
+        self._run_bg(self._diag_btn, "诊断中…", netdiag.diagnose, _show)
 
     def _copy_lan_url(self) -> None:
         text = self.lan_url.text().strip()
@@ -522,7 +563,9 @@ class SettingsDialog(QDialog):
         s.video_sink = self.sink_combo.currentData() or "auto"
         s.force_ipv4 = self.ipv4_check.isChecked()
         s.last_client_ip = self._settings.last_client_ip
+        s.last_client_mac = self._settings.last_client_mac
         s.last_ip = self._settings.last_ip
+        s.window_rect = list(self._settings.window_rect)
         s.audio_enabled = self.audio_check.isChecked()
         s.legacy_ports = self.legacy_check.isChecked()
         s.flip_mode = self.flip_combo.currentData()
