@@ -64,6 +64,9 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var lastChangeCount: Int = NSPasteboard.general.changeCount
     private var lastRemoteClipboard: String = ""
 
+    private let isZh: Bool = Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") ?? false
+    private func t(_ zh: String, _ en: String) -> String { isZh ? zh : en }
+
     private let eventSource: CGEventSource? = {
         let src = CGEventSource(stateID: .hidSystemState)
         src?.localEventsSuppressionInterval = 0.0
@@ -87,7 +90,7 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         try? "".write(toFile: logPath, atomically: true, encoding: .utf8)
         loadConfig()
         parseCliArgs()
-        writeLog("launched v3.0.1 host=\(config.host) backup=\(config.backupHost ?? "") port=\(config.port) tokenLen=\(config.token.count)")
+        writeLog("launched v3.1.0 lang=\(isZh ? "zh" : "en") host=\(config.host) backup=\(config.backupHost ?? "") port=\(config.port) tokenLen=\(config.token.count)")
         setupStatusBar()
         let trusted = promptAccessibilityIfNeeded(prompt: true)
         lastReportedAxTrusted = trusted
@@ -177,50 +180,50 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
 
         let menu = NSMenu()
         menu.delegate = self
-        statusMenuItem = NSMenuItem(title: "状态：等待连接 Windows…", action: nil, keyEquivalent: "")
+        statusMenuItem = NSMenuItem(title: t("状态：等待连接 Windows…", "Status: Waiting for Windows…"), action: nil, keyEquivalent: "")
         statusMenuItem.isEnabled = false
         menu.addItem(statusMenuItem)
 
-        detailMenuItem = NSMenuItem(title: "目标：-", action: nil, keyEquivalent: "")
+        detailMenuItem = NSMenuItem(title: t("目标：-", "Target: -"), action: nil, keyEquivalent: "")
         detailMenuItem.isEnabled = false
         menu.addItem(detailMenuItem)
 
-        let pairItem = NSMenuItem(title: "配对 / 修改 Windows 连接…", action: #selector(openPairingDialog), keyEquivalent: "p")
+        let pairItem = NSMenuItem(title: t("配对 / 修改 Windows 连接…", "Pair / Edit Windows Host…"), action: #selector(openPairingDialog), keyEquivalent: "p")
         pairItem.target = self
         menu.addItem(pairItem)
 
-        let resetPairItem = NSMenuItem(title: "取消配对并重置配置", action: #selector(resetPairing), keyEquivalent: "")
+        let resetPairItem = NSMenuItem(title: t("取消配对并重置配置", "Unpair & Reset Config"), action: #selector(resetPairing), keyEquivalent: "")
         resetPairItem.target = self
         menu.addItem(resetPairItem)
 
-        let discoveredRoot = NSMenuItem(title: "发现的 Windows 电脑", action: nil, keyEquivalent: "")
+        let discoveredRoot = NSMenuItem(title: t("发现的 Windows 电脑", "Discovered Windows PCs"), action: nil, keyEquivalent: "")
         discoveredMenu = NSMenu()
         discoveredRoot.submenu = discoveredMenu
         menu.addItem(discoveredRoot)
         rebuildDiscoveredMenu()
 
-        let reconnectItem = NSMenuItem(title: "立即重连", action: #selector(reconnectNow), keyEquivalent: "r")
+        let reconnectItem = NSMenuItem(title: t("立即重连", "Reconnect Now"), action: #selector(reconnectNow), keyEquivalent: "r")
         reconnectItem.target = self
         menu.addItem(reconnectItem)
 
         menu.addItem(NSMenuItem.separator())
 
-        let displayRoot = NSMenuItem(title: "目标显示器", action: nil, keyEquivalent: "")
+        let displayRoot = NSMenuItem(title: t("目标显示器", "Target Display"), action: nil, keyEquivalent: "")
         displayMenu = NSMenu()
         displayRoot.submenu = displayMenu
         menu.addItem(displayRoot)
         rebuildDisplayMenu()
 
-        accessMenuItem = NSMenuItem(title: "检查辅助功能权限", action: #selector(checkAccessibility), keyEquivalent: "")
+        accessMenuItem = NSMenuItem(title: t("检查辅助功能权限", "Check Accessibility Permission"), action: #selector(checkAccessibility), keyEquivalent: "")
         accessMenuItem.target = self
         menu.addItem(accessMenuItem)
 
-        loginMenuItem = NSMenuItem(title: "登录时自动启动", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+        loginMenuItem = NSMenuItem(title: t("登录时自动启动", "Launch at Login"), action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
         loginMenuItem.target = self
         menu.addItem(loginMenuItem)
 
         menu.addItem(NSMenuItem.separator())
-        let quitItem = NSMenuItem(title: "退出 Airflow 伴侣", action: #selector(quitApp), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: t("退出 Airflow 伴侣", "Quit Airflow Companion"), action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
 
@@ -232,8 +235,8 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         rebuildDiscoveredMenu()
         let trusted = AXIsProcessTrusted()
         accessMenuItem.title = trusted
-            ? "辅助功能权限：已授权 ✓"
-            : "⚠ 辅助功能未生效（若已勾选请点「-」移除再重加）"
+            ? t("辅助功能权限：已授权 ✓", "Accessibility: Granted ✓")
+            : t("⚠ 辅助功能未生效（若已勾选请点「-」移除再重加）", "⚠ Accessibility Inactive (remove '-' and re-add)")
         loginMenuItem.state = isLaunchAtLoginEnabled() ? .on : .off
         updateDetailText()
     }
@@ -304,7 +307,7 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     private func rebuildDiscoveredMenu() {
         discoveredMenu?.removeAllItems()
         if discoveredPCs.isEmpty {
-            let empty = NSMenuItem(title: "未扫描到运行中的 Airflow（请确认同一 Wi-Fi）", action: nil, keyEquivalent: "")
+            let empty = NSMenuItem(title: t("未扫描到运行中的 Airflow（请确认同一 Wi-Fi）", "No running Airflow PC found (same Wi-Fi required)"), action: nil, keyEquivalent: "")
             empty.isEnabled = false
             discoveredMenu?.addItem(empty)
             return
@@ -312,7 +315,7 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         for (idx, pc) in discoveredPCs.enumerated() {
             let addr = pc.ip ?? pc.host ?? ""
             let item = NSMenuItem(
-                title: "\(pc.name)（\(addr)）",
+                title: t("\(pc.name)（\(addr)）", "\(pc.name) (\(addr))"),
                 action: #selector(selectDiscoveredPC(_:)),
                 keyEquivalent: ""
             )
@@ -369,11 +372,14 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
 
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = "连接 Windows 端 Airflow"
-        alert.informativeText = "在 Windows 投屏等待页或「设置 → Mac 控制」可查看 IP 与 6 位配对口令。"
+        alert.messageText = t("连接 Windows 端 Airflow", "Connect to Airflow on Windows")
+        alert.informativeText = t(
+            "在 Windows 投屏等待页或「设置 → Mac 控制」可查看 IP 与 6 位配对口令。",
+            "Find the Windows IP and 6-digit pairing code on the Airflow waiting screen or Settings -> Mac Control."
+        )
         alert.alertStyle = .informational
-        alert.addButton(withTitle: "连接并保存")
-        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: t("连接并保存", "Connect & Save"))
+        alert.addButton(withTitle: t("取消", "Cancel"))
 
         let container = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 96))
 
@@ -386,19 +392,19 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             defaultHost = ""
         }
 
-        let hostLabel = NSTextField(labelWithString: "Windows IP：")
+        let hostLabel = NSTextField(labelWithString: t("Windows IP：", "Windows IP:"))
         hostLabel.frame = NSRect(x: 0, y: 66, width: 92, height: 22)
         let hostField = NSTextField(string: defaultHost)
-        hostField.placeholderString = "例如 192.168.10.40"
+        hostField.placeholderString = t("例如 192.168.10.40", "e.g. 192.168.10.40")
         hostField.frame = NSRect(x: 96, y: 64, width: 220, height: 24)
 
-        let tokenLabel = NSTextField(labelWithString: "6 位配对码：")
+        let tokenLabel = NSTextField(labelWithString: t("6 位配对码：", "Pairing Code:"))
         tokenLabel.frame = NSRect(x: 0, y: 34, width: 92, height: 22)
         let tokenField = NSTextField(string: config.token)
-        tokenField.placeholderString = "输入 Windows 端显示的 6 位数字"
+        tokenField.placeholderString = t("输入 Windows 端显示的 6 位数字", "6-digit code shown on Windows")
         tokenField.frame = NSRect(x: 96, y: 32, width: 220, height: 24)
 
-        let portLabel = NSTextField(labelWithString: "服务端口：")
+        let portLabel = NSTextField(labelWithString: t("服务端口：", "Link Port:"))
         portLabel.frame = NSRect(x: 0, y: 2, width: 92, height: 22)
         let portField = NSTextField(string: String(config.port))
         portField.frame = NSRect(x: 96, y: 0, width: 100, height: 24)
@@ -507,12 +513,12 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     private func rebuildDisplayMenu() {
         displayMenu.removeAllItems()
 
-        let autoItem = NSMenuItem(title: "自动（优先 AirPlay 扩展屏）", action: #selector(selectAutoDisplay), keyEquivalent: "")
+        let autoItem = NSMenuItem(title: t("自动（优先 AirPlay 扩展屏）", "Auto (Prefer AirPlay Extended)"), action: #selector(selectAutoDisplay), keyEquivalent: "")
         autoItem.target = self
         autoItem.state = (displayChoice == .auto) ? .on : .off
         displayMenu.addItem(autoItem)
 
-        let mainItem = NSMenuItem(title: "主显示器", action: #selector(selectMainDisplay), keyEquivalent: "")
+        let mainItem = NSMenuItem(title: t("主显示器", "Main Display"), action: #selector(selectMainDisplay), keyEquivalent: "")
         mainItem.target = self
         mainItem.state = (displayChoice == .main) ? .on : .off
         displayMenu.addItem(mainItem)
@@ -520,8 +526,11 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         displayMenu.addItem(NSMenuItem.separator())
         for (idx, id) in activeDisplays().enumerated() {
             let b = CGDisplayBounds(id)
-            let tag = CGDisplayIsBuiltin(id) != 0 ? "内建" : "外接/AirPlay"
-            let title = "显示器 \(idx + 1)（\(Int(b.width))×\(Int(b.height)) · \(tag)）"
+            let tag = CGDisplayIsBuiltin(id) != 0 ? t("内建", "Built-in") : t("外接/AirPlay", "External/AirPlay")
+            let title = t(
+                "显示器 \(idx + 1)（\(Int(b.width))×\(Int(b.height)) · \(tag)）",
+                "Display \(idx + 1) (\(Int(b.width))×\(Int(b.height)) · \(tag))"
+            )
             let item = NSMenuItem(title: title, action: #selector(selectSpecificDisplay(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = NSNumber(value: id)
@@ -550,9 +559,9 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     private func updateDetailText() {
         let hostText = activeTargetHost.isEmpty ? config.host : activeTargetHost
         if lastErrorText.isEmpty {
-            detailMenuItem.title = "目标：\(hostText):\(config.port)"
+            detailMenuItem.title = t("目标：\(hostText):\(config.port)", "Target: \(hostText):\(config.port)")
         } else {
-            detailMenuItem.title = "详情：\(lastErrorText)"
+            detailMenuItem.title = t("详情：\(lastErrorText)", "Detail: \(lastErrorText)")
         }
     }
 
@@ -561,22 +570,28 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             guard let self = self else { return }
             let trusted = AXIsProcessTrusted()
             self.accessMenuItem.title = trusted
-                ? "辅助功能权限：已授权 ✓"
-                : "⚠ 辅助功能未生效（若已勾选请点「-」移除再重加）"
+                ? self.t("辅助功能权限：已授权 ✓", "Accessibility: Granted ✓")
+                : self.t("⚠ 辅助功能未生效（若已勾选请点「-」移除再重加）", "⚠ Accessibility Inactive (remove '-' and re-add)")
             self.updateDetailText()
             if self.isConnected {
                 let rttText = self.lastRttMs.map { " · \($0)ms" } ?? ""
                 self.statusItem.button?.title = trusted ? "Airflow ✓" : "Airflow ⚠"
                 self.statusMenuItem.title = trusted
-                    ? "状态：已连接 Windows\(rttText)"
-                    : "状态：已连接（⚠ 未获辅助功能权限，点击/键盘无效）"
+                    ? self.t("状态：已连接 Windows\(rttText)", "Status: Connected\(rttText)")
+                    : self.t("状态：已连接（⚠ 未获辅助功能权限，点击/键盘无效）", "Status: Connected (⚠ Accessibility required)")
             } else if self.config.token.isEmpty || self.config.host == "127.0.0.1" {
                 self.statusItem.button?.title = "Airflow ⚙"
-                self.statusMenuItem.title = "状态：未配对（点击「配对 / 修改 Windows 连接」）"
+                self.statusMenuItem.title = self.t(
+                    "状态：未配对（点击「配对 / 修改 Windows 连接」）",
+                    "Status: Not Paired (Click Pair / Edit Windows Host)"
+                )
             } else {
                 self.statusItem.button?.title = "Airflow…"
                 let hostText = self.activeTargetHost.isEmpty ? self.config.host : self.activeTargetHost
-                self.statusMenuItem.title = "状态：等待连接 \(hostText):\(self.config.port)"
+                self.statusMenuItem.title = self.t(
+                    "状态：等待连接 \(hostText):\(self.config.port)",
+                    "Status: Connecting to \(hostText):\(self.config.port)…"
+                )
             }
         }
     }
@@ -625,7 +640,10 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                 self.receiveLoop(conn)
             case .waiting(let err):
                 self.isConnected = false
-                self.lastErrorText = "等待网络/权限：\(err.localizedDescription)"
+                self.lastErrorText = self.t(
+                    "等待网络/权限：\(err.localizedDescription)",
+                    "Waiting for network/permission: \(err.localizedDescription)"
+                )
                 self.writeLog("state=waiting (\(targetHost)): \(err)")
                 DispatchQueue.main.async { self.releaseAllInputs() }
                 self.updateStatusUI()
@@ -633,7 +651,10 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                 self.scheduleReconnect(delay: 6.0)
             case .failed(let err):
                 self.isConnected = false
-                self.lastErrorText = "连接失败：\(err.localizedDescription)"
+                self.lastErrorText = self.t(
+                    "连接失败：\(err.localizedDescription)",
+                    "Connection failed: \(err.localizedDescription)"
+                )
                 self.writeLog("state=failed (\(targetHost)): \(err)")
                 DispatchQueue.main.async { self.releaseAllInputs() }
                 self.updateStatusUI()
@@ -722,8 +743,8 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             let reason = (obj["reason"] as? String) ?? "unknown"
             writeLog("server error: \(reason)")
             lastErrorText = (reason == "bad_token")
-                ? "配对口令不匹配（点「配对 / 修改 Windows 连接」重输 6 位口令）"
-                : "服务端拒绝：\(reason)"
+                ? t("配对口令不匹配（点「配对 / 修改 Windows 连接」重输 6 位口令）", "Invalid pairing code (open Pair / Edit Windows Host)")
+                : t("服务端拒绝：\(reason)", "Server rejected: \(reason)")
             isConnected = false
             updateStatusUI()
         case "ping":
@@ -791,11 +812,14 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         hasAlertedAxInvalid = true
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = "Airflow Companion 需要重新授权辅助功能"
-        alert.informativeText = "检测到当前辅助功能权限未生效（更新 App 后 macOS 会使旧授权失效，即使列表里看起来仍勾选）。\n\n请点击下方按钮打开系统设置 → 隐私与安全性 → 辅助功能：\n1. 选中 Airflow Companion 并点左下角「-」移除；\n2. 再点「+」重新添加并开启开关。"
+        alert.messageText = t("Airflow Companion 需要重新授权辅助功能", "Airflow Companion Needs Accessibility Permission")
+        alert.informativeText = t(
+            "检测到当前辅助功能权限未生效（更新 App 后 macOS 会使旧授权失效，即使列表里看起来仍勾选）。\n\n请点击下方按钮打开系统设置 → 隐私与安全性 → 辅助功能：\n1. 选中 Airflow Companion 并点左下角「-」移除；\n2. 再点「+」重新添加并开启开关。",
+            "Accessibility permission is inactive (macOS invalidates old grants after updating an app, even if the checkbox still appears checked).\n\nOpen System Settings -> Privacy & Security -> Accessibility:\n1. Select Airflow Companion and click '-' to remove it;\n2. Click '+' to add it again and toggle it on."
+        )
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "打开辅助功能设置")
-        alert.addButton(withTitle: "稍后")
+        alert.addButton(withTitle: t("打开辅助功能设置", "Open Accessibility Settings"))
+        alert.addButton(withTitle: t("稍后", "Later"))
         if alert.runModal() == .alertFirstButtonReturn,
            let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)

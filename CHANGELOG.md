@@ -1,5 +1,13 @@
 # 更新日志
 
+## v3.1.0
+
+- **智能避让 Windows Hyper-V / WSL 保留端口（解决重启后偶发黑屏）**：新增 `choose_uxplay_port_base()` 启动前 TCP/UDP 独占绑定探测（识别 `excludedportrange` 占用的 TCP `7100`），被保留时自动分配空闲 `-p <base>` 端口段，并在运行时捕获 `socket_failed` 自动切换重连恢复
+- **彻底清理 Deskflow 遗留代码与体积**：移除 `deskflow-portable.zip`、`kvm.py` 与旧版安装脚本，精简打包体积，全面由原生轻量 `Airflow Companion` 提供键鼠与剪贴板协同
+- **完整中英双语支持（Auto / 简体中文 / English）**：新增 `i18n.py` 与设置面板语言选项，统一覆盖 Windows 主界面、托盘菜单、状态角标、快捷弹窗、网络诊断、局域网下载页（`?lang=zh|en`）及 Mac 端 `Airflow Companion.swift`
+- **默认启用 `d3d11videosink` 渲染器 & 等待页应用图标**：降低首包渲染缓冲延迟（不影响已有用户配置），并在投屏等待主界面展示居中品牌图标
+- **文档与开源规范整理**：提供英文主 [README.md](README.md) 与 [README.zh-CN.md](README.zh-CN.md) 双语介绍页（含产品对比表与 v4.0 极速通道规划）
+
 ## v3.0.1
 
 - **修复接管/退出后 Windows 与 Mac 键鼠卡键**：Windows 低层键鼠钩子不再吞掉接管前已按下的 unmatched `KeyUp` / `ButtonUp`；退出接管或关闭窗口时，立即释放本机全部键位/鼠标键、无条件恢复系统光标，并同步发送 `release_all` 让 Mac Companion 清除修饰键与鼠标按下状态；Mac 端在任意断线或退出场景下同样自动调用 `releaseAllInputs()`

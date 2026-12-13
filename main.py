@@ -30,7 +30,7 @@ from PyQt6.QtWidgets import (
 
 from airflow_link import AirflowLinkServer
 from config import APP_NAME, Settings, load_settings, save_settings, set_autostart
-from kvm import resolve_deskflow
+from i18n import set_language, tr
 from lanshare import LanShare
 from link_protocol import TOGGLE_KEY_VK
 from netutil import is_lan_ipv4, local_ip
@@ -42,6 +42,7 @@ from runtime_ops import (
     _parse_fps_plist,
     bonjour_installed,
     check_airplay_mdns,
+    choose_uxplay_port_base,
     ensure_bonjour_running,
     ensure_firewall_rule,
     ensure_link_firewall_rule,
@@ -83,7 +84,7 @@ from win32_hooks import (
 )
 from win32_hooks import set_prevent_sleep as _win32_set_prevent_sleep
 
-APP_VERSION = "3.0.1"
+APP_VERSION = "3.1.0"
 LOG_FILE = Path(tempfile.gettempdir()) / "Airflow.log"
 _MAX_LOG_BYTES = 2 * 1024 * 1024
 
@@ -179,7 +180,7 @@ class QuickChooser(QDialog):
         )
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 14, 18, 14)
-        self._title = QLabel("客户端已连接")
+        self._title = QLabel(tr("客户端已连接", "Client Connected"))
         self._title.setObjectName("quickTitle")
         root.addWidget(self._title)
         self._hint = QLabel("")
@@ -187,9 +188,9 @@ class QuickChooser(QDialog):
         self._hint.setWordWrap(True)
         root.addWidget(self._hint)
         row = QHBoxLayout()
-        b1 = QPushButton("全屏镜像")
-        b2 = QPushButton("等比缩放")
-        b3 = QPushButton("扩展屏 (1:1)")
+        b1 = QPushButton(tr("全屏镜像", "Fullscreen Stretch"))
+        b2 = QPushButton(tr("等比缩放", "Aspect Fit"))
+        b3 = QPushButton(tr("扩展屏 (1:1)", "Extended (1:1)"))
         b1.clicked.connect(lambda: self._choose("fullscreen"))
         b2.clicked.connect(lambda: self._choose("fit"))
         b3.clicked.connect(lambda: self._choose("native"))
@@ -197,7 +198,10 @@ class QuickChooser(QDialog):
         row.addWidget(b2)
         row.addWidget(b3)
         root.addLayout(row)
-        self._remember = QCheckBox("记住为该客户端类型的默认（下次不再询问）")
+        self._remember = QCheckBox(tr(
+            "记住为该客户端类型的默认（下次不再询问）",
+            "Remember as default for this device type",
+        ))
         root.addWidget(self._remember)
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
@@ -320,7 +324,8 @@ class ReceiverWindow(QWidget):
         self._toast_text = ""
         self._toast_until = 0.0
         self._chooser = None
-        self._kvm_proc: QProcess | None = None
+        self._port_retry_offset: int = 0
+        self._port_retry_count: int = 0
         self._lan = LanShare()
         self._link = AirflowLinkServer(self, log_fn=log)
         self._link.connected_changed.connect(self._on_link_connected_changed)
@@ -340,6 +345,13 @@ class ReceiverWindow(QWidget):
         self.setStyleSheet("background-color: #000000;")
         self.setWindowIcon(self._load_app_icon())
 
+        self._icon_label = QLabel(self)
+        self._icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._icon_label.setStyleSheet("background:transparent;")
+        pm = self._load_app_pixmap(72)
+        if not pm.isNull():
+            self._icon_label.setPixmap(pm)
+
         self._status = QLabel(self)
         self._status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._status.setStyleSheet(
@@ -354,7 +366,7 @@ class ReceiverWindow(QWidget):
             Qt.TextInteractionFlag.TextSelectableByMouse)
         self._lan_label.hide()
 
-        self._lan_btn = QPushButton("复制下载链接（F3）", self)
+        self._lan_btn = QPushButton(tr("复制下载链接（F3）", "Copy Companion Link (F3)"), self)
         self._lan_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._lan_btn.setFixedWidth(240)
         self._lan_btn.setStyleSheet(
@@ -366,10 +378,14 @@ class ReceiverWindow(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 24, 24, 24)
+        layout.addStretch()
+        layout.addWidget(self._icon_label, alignment=Qt.AlignmentFlag.AlignHCenter)
+        layout.addSpacing(14)
         layout.addWidget(self._status)
         layout.addSpacing(14)
         layout.addWidget(self._lan_label)
         layout.addWidget(self._lan_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
+        layout.addStretch()
 
         self._embed_timer = QTimer(self)
         self._embed_timer.setInterval(500)
@@ -396,7 +412,10 @@ class ReceiverWindow(QWidget):
     # ---------- 启动 ----------
     def start(self) -> None:
         _ = self.winId()
-        self._status.setText(f"Airflow {APP_VERSION} 正在启动…\n正在初始化投屏服务与网络环境…")
+        self._status.setText(tr(
+            f"Airflow {APP_VERSION} 正在启动…\n正在初始化投屏服务与网络环境…",
+            f"Airflow {APP_VERSION} starting…\nInitializing AirPlay receiver & network…",
+        ))
         self._apply_display_mode()
         QApplication.processEvents()
 
@@ -418,7 +437,10 @@ class ReceiverWindow(QWidget):
             self._ensure_link_server()
             self._ensure_lan_share()
             self._update_lan_ui()
-            self._status.setText("测试模式：已跳过 uxplay 启动\n\n按 ESC 或 Q 退出")
+            self._status.setText(tr(
+                "测试模式：已跳过 uxplay 启动\n\n按 ESC 或 Q 退出",
+                "Test mode: uxplay launch skipped\n\nPress ESC or Q to quit",
+            ))
             return
 
         # 后台执行耗时系统检查与 Bonjour 拉起，确保窗口首帧无卡顿反馈
@@ -452,7 +474,6 @@ class ReceiverWindow(QWidget):
         self._ensure_lan_share()
         self._update_lan_ui()
         self._launch_uxplay()
-        self._start_kvm()
         QTimer.singleShot(3500, self._schedule_mdns_check)
 
     def _schedule_mdns_check(self) -> None:
@@ -470,7 +491,10 @@ class ReceiverWindow(QWidget):
                 return
             if ok is False:
                 log(f"mdns check: AirPlay service '{name}' not visible via dns-sd")
-                self._mdns_warning = "\n⚠ 未检测到 AirPlay 广播（可按 F5 或托盘「刷新 AirPlay 广播」）"
+                self._mdns_warning = tr(
+                    "\n⚠ 未检测到 AirPlay 广播（可按 F5 或托盘「刷新 AirPlay 广播」）",
+                    "\n⚠ AirPlay mDNS advertisement not detected (press F5 or tray -> Refresh Bonjour)",
+                )
                 self._restore_idle_status()
             elif ok is True and self._mdns_warning:
                 self._mdns_warning = ""
@@ -483,8 +507,12 @@ class ReceiverWindow(QWidget):
         """异步重启 Bonjour 服务并重启 uxplay 与 mDNS 广播。"""
         if self._shutting_down:
             return
+        self._icon_label.show()
         self._status.show()
-        self._status.setText("正在刷新 Bonjour 广播与 AirPlay 服务…\n如弹出 UAC 请点「是」")
+        self._status.setText(tr(
+            "正在刷新 Bonjour 广播与 AirPlay 服务…\n如弹出 UAC 请点「是」",
+            "Refreshing Bonjour mDNS & AirPlay service…\nClick Yes if UAC prompts",
+        ))
         worker = _FuncWorker(lambda: restart_bonjour(log_fn=log, process_qt_events=False))
         self._bg_workers.add(worker)
 
@@ -562,7 +590,21 @@ class ReceiverWindow(QWidget):
         raw = os.environ.get("UXPLAY_ARGS")
         if raw:
             return shlex.split(raw)
-        return self._settings.uxplay_args()
+        args = list(self._settings.uxplay_args())
+        if self._settings.legacy_ports or self._port_retry_offset > 0:
+            args = [a for a in args if a != "-p"]
+            port_base = choose_uxplay_port_base(
+                prefer_legacy=(self._settings.legacy_ports and self._port_retry_offset == 0),
+                start_base=17000 + self._port_retry_offset,
+            )
+            if port_base == 0:
+                args.append("-p")
+            elif port_base is not None and port_base > 0:
+                log(f"ports: legacy AirPlay port blocked (Hyper-V/WSL), using -p {port_base}")
+                args += ["-p", str(port_base)]
+            else:
+                log("ports: no free fixed port block found, falling back to OS dynamic ports")
+        return args
 
     @staticmethod
     def _boost_priority(proc: QProcess) -> None:
@@ -607,21 +649,25 @@ class ReceiverWindow(QWidget):
             log("bonjour: installed")
             return
         log("bonjour: not installed, auto-installing")
-        self._status.setText(
+        self._status.setText(tr(
             "首次运行：正在自动安装 Apple Bonjour…\n"
             "如弹出「用户账户控制」，请点击「是」。\n"
-            "安装完成后会自动继续，无需操作。")
+            "安装完成后会自动继续，无需操作。",
+            "First run: installing Apple Bonjour…\n"
+            "Click Yes if User Account Control prompts.\n"
+            "Airflow will continue automatically once finished.",
+        ))
         QApplication.processEvents()
         self._bonjour_ok = install_bonjour(log_fn=log)
         log(f"bonjour: auto-install ok={self._bonjour_ok}")
 
     def _ensure_lan_share(self) -> None:
-        """局域网分享在「Mac 伴侣/键盘共享 + 局域网分享」开启时提供。"""
-        want = (self._settings.link_enabled or self._settings.kvm_enabled) and self._settings.lan_share
+        """局域网分享在「Mac 伴侣 + 局域网分享」开启时提供。"""
+        want = self._settings.link_enabled and self._settings.lan_share
         if not want:
             if self._lan.running:
                 self._lan.stop()
-                log("lan share stopped (link/kvm/lan disabled)")
+                log("lan share stopped (link/lan disabled)")
             return
         ok, msg = self._lan.start(
             link_port=self._settings.link_port,
@@ -650,13 +696,22 @@ class ReceiverWindow(QWidget):
     def _link_status_text(self) -> str:
         key = self._settings.link_toggle_key
         if not self._settings.link_enabled:
-            return "Mac 伴侣服务已关闭"
+            return tr("Mac 伴侣服务已关闭", "Mac Companion service is disabled")
         if self._link.is_connected:
             if not self._link.peer_ax_trusted:
-                return f"已连接 {self._link.peer_label}（⚠ Mac 端辅助功能未生效，请先移除再重新勾选）"
+                return tr(
+                    f"已连接 {self._link.peer_label}（⚠ Mac 端辅助功能未生效，请先移除再重新勾选）",
+                    f"Connected to {self._link.peer_label} (⚠ Accessibility not active — remove & re-add)",
+                )
             rtt = f" · {self._link_rtt_ms:.1f}ms" if self._link_rtt_ms is not None else ""
-            return f"已连接 {self._link.peer_label}{rtt}（按 {key} 接管/释放键鼠）"
-        return f"伴侣端口：{self._settings.link_port} · 配对口令 {self._settings.link_token} · 等待 Mac 伴侣连接"
+            return tr(
+                f"已连接 {self._link.peer_label}{rtt}（按 {key} 接管/释放键鼠）",
+                f"Connected to {self._link.peer_label}{rtt} (press {key} to toggle control)",
+            )
+        return tr(
+            f"伴侣端口：{self._settings.link_port} · 配对口令 {self._settings.link_token} · 等待 Mac 伴侣连接",
+            f"Port: {self._settings.link_port} · Code: {self._settings.link_token} · Waiting for Mac Companion",
+        )
 
     def _on_link_connected_changed(self, connected: bool, peer: str) -> None:
         log(f"airflow link: connected={connected} peer={peer}")
@@ -665,7 +720,10 @@ class ReceiverWindow(QWidget):
             self._set_mac_capture(False, "link disconnected")
         elif not self._link.peer_ax_trusted:
             self._show_overlay_toast(
-                "⚠ Mac 端辅助功能权限未生效 · 请在 Mac 辅助功能中先「-」移除再重新添加",
+                tr(
+                    "⚠ Mac 端辅助功能权限未生效 · 请在 Mac 辅助功能中先「-」移除再重新添加",
+                    "⚠ Mac Accessibility inactive · Remove (-) and re-add Airflow Companion on Mac",
+                ),
                 6.0,
             )
         self._update_overlay()
@@ -676,7 +734,10 @@ class ReceiverWindow(QWidget):
             self._set_mac_capture(False, "mac accessibility revoked")
         if not trusted and self._link.is_connected:
             self._show_overlay_toast(
-                "⚠ Mac 端辅助功能权限未生效 · 请在 Mac 辅助功能中先「-」移除 Airflow Companion 再重新添加",
+                tr(
+                    "⚠ Mac 端辅助功能权限未生效 · 请在 Mac 辅助功能中先「-」移除 Airflow Companion 再重新添加",
+                    "⚠ Mac Accessibility inactive · Remove (-) and re-add Airflow Companion on Mac",
+                ),
                 6.0,
             )
         self._update_overlay()
@@ -715,14 +776,20 @@ class ReceiverWindow(QWidget):
         if active and not self._link.peer_ax_trusted:
             log("mac capture blocked: mac accessibility not trusted")
             self._show_overlay_toast(
-                "⚠ Mac 端辅助功能权限未生效 · 请在 Mac 辅助功能中先「-」移除再重新添加 Airflow Companion",
+                tr(
+                    "⚠ Mac 端辅助功能权限未生效 · 请在 Mac 辅助功能中先「-」移除再重新添加 Airflow Companion",
+                    "⚠ Mac Accessibility inactive · Remove (-) and re-add Airflow Companion on Mac",
+                ),
                 6.0,
             )
             return
         if active and self._settings.link_require_stream and not self._connected:
             log("mac capture blocked: stream not connected")
             self._show_overlay_toast(
-                f"当前未在投屏 · 请先隔空播放连接画面后再按 {self._settings.link_toggle_key} 接管",
+                tr(
+                    f"当前未在投屏 · 请先隔空播放连接画面后再按 {self._settings.link_toggle_key} 接管",
+                    f"Not streaming · Connect AirPlay first before pressing {self._settings.link_toggle_key}",
+                ),
                 4.0,
             )
             return
@@ -754,11 +821,14 @@ class ReceiverWindow(QWidget):
         if reason in ("F4", "click", "toggle"):
             if active:
                 self._show_overlay_toast(
-                    f"Mac 控制已开启（按 {self._settings.link_toggle_key} 切回本机）",
+                    tr(
+                        f"Mac 控制已开启（按 {self._settings.link_toggle_key} 切回本机）",
+                        f"Controlling Mac (press {self._settings.link_toggle_key} to return)",
+                    ),
                     2.5,
                 )
             else:
-                self._show_overlay_toast("已切回本机控制", 2.0)
+                self._show_overlay_toast(tr("已切回本机控制", "Returned to Windows"), 2.0)
         else:
             self._update_overlay()
 
@@ -768,26 +838,38 @@ class ReceiverWindow(QWidget):
             f"stream={self._connected} active={self._mac_input_active}")
         if not self._link.is_connected:
             self._show_overlay_toast(
-                "Mac 伴侣未连接 · 请检查 Mac 顶部 Airflow 图标及「本地网络」权限",
+                tr(
+                    "Mac 伴侣未连接 · 请检查 Mac 顶部 Airflow 图标及「本地网络」权限",
+                    "Mac Companion disconnected · Check Mac menu bar icon & Local Network permission",
+                ),
                 5.0,
             )
             if not self._connected:
-                self._status.setText(
+                self._status.setText(tr(
                     f"Mac 伴侣尚未连接\n"
-                    f"配对口令：{self._settings.link_token}（在 设置 → Mac 控制 打开伴侣配对或下载 .dmg）")
+                    f"配对口令：{self._settings.link_token}（在 设置 → Mac 控制 打开伴侣配对或下载 .dmg）",
+                    f"Mac Companion not connected\n"
+                    f"Pairing Code: {self._settings.link_token} (open Settings -> Mac Control for .dmg & pairing)",
+                ))
                 QTimer.singleShot(4000, self._restore_idle_status)
             return
         if not self._mac_input_active and not self._link.peer_ax_trusted:
             log("mac capture blocked: mac accessibility not trusted")
             self._show_overlay_toast(
-                "⚠ Mac 端辅助功能权限未生效 · 请在 Mac 辅助功能中先「-」移除再重新添加 Airflow Companion",
+                tr(
+                    "⚠ Mac 端辅助功能权限未生效 · 请在 Mac 辅助功能中先「-」移除再重新添加 Airflow Companion",
+                    "⚠ Mac Accessibility inactive · Remove (-) and re-add Airflow Companion on Mac",
+                ),
                 6.0,
             )
             return
         if not self._mac_input_active and self._settings.link_require_stream and not self._connected:
             log("mac capture blocked: stream not connected")
             self._show_overlay_toast(
-                f"当前未在投屏 · 请先在 Mac 隔空播放连接画面后再按 {self._settings.link_toggle_key} 接管",
+                tr(
+                    f"当前未在投屏 · 请先在 Mac 隔空播放连接画面后再按 {self._settings.link_toggle_key} 接管",
+                    f"Not streaming · Start AirPlay mirroring first, then press {self._settings.link_toggle_key}",
+                ),
                 4.0,
             )
             return
@@ -800,39 +882,13 @@ class ReceiverWindow(QWidget):
             rect.right, rect.bottom, self._active_present, self._stream_size
         )
 
-    def _start_kvm(self) -> None:
-        """按设置启动 Deskflow（键盘共享，旧版兼容）。"""
-        if not self._settings.kvm_enabled:
-            return
-        if (self._kvm_proc is not None
-                and self._kvm_proc.state() != QProcess.ProcessState.NotRunning):
-            return
-        exe, source = resolve_deskflow(self._settings.deskflow_path)
-        if exe is None:
-            log("kvm: deskflow not found")
-            return
-        log(f"kvm: starting deskflow ({source}) {exe}")
-        self._kvm_proc = QProcess(self)
-        self._kvm_proc.setProgram(str(exe))
-        self._kvm_proc.setWorkingDirectory(str(exe.parent))
-        self._kvm_proc.start()
-
-    def _stop_kvm(self) -> None:
-        proc = self._kvm_proc
-        if proc is not None and proc.state() != QProcess.ProcessState.NotRunning:
-            log("kvm: stopping deskflow")
-            proc.terminate()
-            if not proc.waitForFinished(3000):
-                proc.kill()
-                proc.waitForFinished(1500)
-        self._kvm_proc = None
-
     def _launch_uxplay(self) -> None:
         exe = resolve_uxplay()
         if exe is None:
-            self._status.setText(
-                "未找到 uxplay.exe\n请把它放到本程序同目录、uxplay\\ 子目录或 PATH 中"
-            )
+            self._status.setText(tr(
+                "未找到 uxplay.exe\n请把它放到本程序同目录、uxplay\\ 子目录或 PATH 中",
+                "uxplay.exe not found\nPlace it next to Airflow.exe, in uxplay\\, or in PATH",
+            ))
             QTimer.singleShot(5000, self.shutdown)
             return
 
@@ -896,8 +952,12 @@ class ReceiverWindow(QWidget):
         log(f"restart uxplay: {reason}")
         self._restarting = True
         try:
+            self._icon_label.show()
             self._status.show()
-            self._status.setText("正在应用设置…\n正在重启投屏服务…")
+            self._status.setText(tr(
+                "正在应用设置…\n正在重启投屏服务…",
+                "Applying settings…\nRestarting AirPlay receiver…",
+            ))
             self._stop_uxplay()
             self._link.restart_mdns_advertiser(self._settings.device_name)
             self._launch_uxplay()
@@ -937,8 +997,14 @@ class ReceiverWindow(QWidget):
                 autostart_changed = old.auto_start != new.auto_start
                 sleep_changed = old.prevent_sleep != new.prevent_sleep
                 tray_changed = old.tray_enabled != new.tray_enabled
+                lang_changed = old.language != new.language
                 self._settings = new
                 save_settings(new)
+                if lang_changed:
+                    set_language(new.language)
+                    self._lan_btn.setText(tr("复制下载链接（F3）", "Copy Companion Link (F3)"))
+                    self._chooser = None
+                    self._rebuild_tray_menu()
                 if autostart_changed:
                     set_autostart(new.auto_start)
                     log(f"auto start set to {new.auto_start}")
@@ -951,11 +1017,6 @@ class ReceiverWindow(QWidget):
                         self._tray.hide()
                         self._tray = None
                         log("tray icon removed")
-                if old.kvm_enabled != new.kvm_enabled:
-                    if new.kvm_enabled:
-                        self._start_kvm()
-                    else:
-                        self._stop_kvm()
                 if old.force_ipv4 != new.force_ipv4:
                     import netopt
                     msg = netopt.set_ipv6_enabled(not new.force_ipv4)
@@ -965,8 +1026,7 @@ class ReceiverWindow(QWidget):
                         or old.device_name != new.device_name):
                     self._link.stop()
                     self._ensure_link_server()
-                if (old.lan_share != new.lan_share or old.kvm_enabled != new.kvm_enabled
-                        or old.link_enabled != new.link_enabled):
+                if old.lan_share != new.lan_share or old.link_enabled != new.link_enabled:
                     self._ensure_lan_share()
                 self._update_lan_ui()
                 if not self._connected:
@@ -1009,9 +1069,16 @@ class ReceiverWindow(QWidget):
             self._chooser = QuickChooser(self._apply_chooser_choice)
         kind = {"mac": "Mac", "ipad": "iPad"}.get(self._client_type, model)
         self._chooser.ask(
-            f"检测到 {kind} 已连接 · 本次如何在 PC 上显示？",
-            "镜像/扩展由 Mac 端决定，这里只决定 PC 端怎么呈现画面。\n"
-            "点击按钮，或按 1 = 全屏镜像，2 = 等比缩放，3 = 扩展屏 (1:1)，回车 = 保持默认",
+            tr(
+                f"检测到 {kind} 已连接 · 本次如何在 PC 上显示？",
+                f"{kind} connected · Choose PC presentation mode",
+            ),
+            tr(
+                "镜像/扩展由 Mac 端决定，这里只决定 PC 端怎么呈现画面。\n"
+                "点击按钮，或按 1 = 全屏镜像，2 = 等比缩放，3 = 扩展屏 (1:1)，回车 = 保持默认",
+                "Mirror vs Extended Display is controlled on macOS; this sets how it fills the PC window.\n"
+                "Click or press 1 = Fullscreen Stretch, 2 = Aspect Fit, 3 = Extended 1:1, Enter = Default",
+            ),
             self._target_screen(),
         )
 
@@ -1094,9 +1161,11 @@ class ReceiverWindow(QWidget):
                     self._stream_size = (w, h)
             embed_sdl_window(target, int(self.winId()))
             self._child_hwnd = target
+            self._port_retry_count = 0
             log(f"uxplay video window embedded: hwnd={target:#x} "
                 f"class={get_window_class(target)} "
                 f"stream={self._stream_size} present={self._active_present}")
+            self._icon_label.hide()
             self._status.hide()
             self._lan_label.hide()
             self._lan_btn.hide()
@@ -1186,6 +1255,7 @@ class ReceiverWindow(QWidget):
         if self._chooser is not None:
             self._chooser.hide()
         self._restore_idle_status()
+        self._icon_label.show()
         self._status.show()
         self._update_lan_ui()
         self._update_overlay()
@@ -1263,10 +1333,30 @@ class ReceiverWindow(QWidget):
             self._bonjour_ok = False
             log("bonjour: dnssd register failed")
             if not self._connected:
-                self._status.setText(
+                self._status.setText(tr(
                     "⚠ AirPlay 广播注册失败（Bonjour 服务未运行）\n"
-                    "请确认 Bonjour Service 已启动，然后按 F5 重启投屏")
+                    "请确认 Bonjour Service 已启动，然后按 F5 重启投屏",
+                    "⚠ AirPlay mDNS registration failed (Bonjour Service stopped)\n"
+                    "Ensure Bonjour Service is running, then press F5 to restart",
+                ))
+                self._icon_label.show()
                 self._status.show()
+        if evt.get("socket_failed"):
+            log("uxplay: socket init failed (possible Hyper-V/WSL excluded port conflict)")
+            self._connected = False
+            self._connected_at = None
+            self._set_mac_capture(False, "socket failed")
+            if not self._shutting_down and not self._restarting and self._port_retry_count < 3:
+                self._port_retry_count += 1
+                self._port_retry_offset += 100
+                self._show_overlay_toast(
+                    tr(
+                        "⚠ 检测到端口被系统保留（Hyper-V/WSL），正在自动切换空闲端口重启…",
+                        "⚠ Port conflict detected (Hyper-V/WSL), switching to a free port range...",
+                    ),
+                    5.0,
+                )
+                QTimer.singleShot(500, lambda: self.restart_uxplay("port conflict auto-recovery"))
         if evt["model"]:
             self._on_client_connected(evt["model"])
         if not self._connected and evt["connected"]:
@@ -1284,10 +1374,12 @@ class ReceiverWindow(QWidget):
         if self._shutting_down or proc is not self._proc:
             return
         if error == QProcess.ProcessError.FailedToStart:
-            self._status.setText(
+            self._status.setText(tr(
                 "uxplay 启动失败\n请确认 uxplay.exe 及其依赖（如 Bonjour）已就绪\n\n"
-                "按 F1 修改设置后重试，或按 ESC / Q 退出"
-            )
+                "按 F1 修改设置后重试，或按 ESC / Q 退出",
+                "uxplay failed to start\nEnsure uxplay.exe and Apple Bonjour are ready\n\n"
+                "Press F1 for Settings, or ESC / Q to quit",
+            ))
 
     def _on_uxplay_finished(self, exit_code: int, exit_status, proc) -> None:
         log(f"uxplay exited: code={exit_code} status={exit_status}")
@@ -1295,12 +1387,18 @@ class ReceiverWindow(QWidget):
             return
         self._proc = None
         self._child_hwnd = 0
+        self._icon_label.show()
         self._status.show()
-        hint = "\n可检查设置面板中的参数，或查看日志定位原因" if exit_code != 0 else ""
-        self._status.setText(
+        hint = tr(
+            "\n可检查设置面板中的参数，或查看日志定位原因",
+            "\nCheck Settings or inspect Airflow.log for details",
+        ) if exit_code != 0 else ""
+        self._status.setText(tr(
             f"uxplay 已退出（代码 {exit_code}）{hint}\n\n"
-            f"按 F1 修改设置后重新应用，或按 ESC / Q 退出"
-        )
+            f"按 F1 修改设置后重新应用，或按 ESC / Q 退出",
+            f"uxplay exited (code {exit_code}){hint}\n\n"
+            f"Press F1 to open Settings, or ESC / Q to quit",
+        ))
 
     # ---------- 截图（调试） ----------
     def _save_screenshot(self, path: str) -> None:
@@ -1313,6 +1411,26 @@ class ReceiverWindow(QWidget):
             log(f"screenshot failed: {exc}")
 
     # ---------- 图标 / 托盘 ----------
+    @staticmethod
+    def _load_app_pixmap(size: int = 72) -> QPixmap:
+        candidates = []
+        if getattr(sys, "frozen", False):
+            for fname in ("app_icon.png", "app_icon.ico"):
+                candidates.append(Path(sys.executable).parent / fname)
+                candidates.append(Path(getattr(sys, "_MEIPASS", "")) / fname)
+        for fname in ("app_icon.png", "app_icon.ico"):
+            candidates.append(Path(__file__).resolve().parent / fname)
+        for p in candidates:
+            if p.is_file():
+                pm = QPixmap(str(p))
+                if not pm.isNull():
+                    return pm.scaled(
+                        size, size,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+        return QPixmap()
+
     @staticmethod
     def _load_app_icon() -> QIcon:
         candidates = []
@@ -1327,28 +1445,35 @@ class ReceiverWindow(QWidget):
         pm.fill(Qt.GlobalColor.transparent)
         return QIcon(pm)
 
+    def _rebuild_tray_menu(self) -> None:
+        if self._tray is None:
+            return
+        menu = QMenu()
+        menu.addAction(tr("显示主窗口", "Show Window"), self._show_from_tray)
+        menu.addAction(tr("设置 (F1)", "Settings (F1)"), self.open_settings)
+        menu.addAction(tr("重启投屏服务 (F5)", "Restart Receiver (F5)"), lambda: self.restart_uxplay("tray"))
+        menu.addAction(
+            tr("刷新 AirPlay 广播（重启 Bonjour）", "Refresh AirPlay (Restart Bonjour)"),
+            lambda: self._refresh_bonjour_and_restart("tray bonjour refresh"),
+        )
+        menu.addSeparator()
+        menu.addAction(tr("显示方式：全屏拉伸", "Presentation: Fullscreen Stretch"), lambda: self.set_present("fullscreen"))
+        menu.addAction(tr("显示方式：等比缩放", "Presentation: Aspect Fit"), lambda: self.set_present("fit"))
+        menu.addAction(tr("显示方式：1:1 扩展", "Presentation: Extended 1:1"), lambda: self.set_present("native"))
+        menu.addAction(tr("复制 Mac 客户端下载链接", "Copy Mac Companion Link (F3)"), self._copy_lan_link)
+        menu.addSeparator()
+        menu.addAction(tr("退出", "Quit"), lambda: self.shutdown("tray quit"))
+        self._tray.setContextMenu(menu)
+        self._tray.setToolTip(tr(f"{APP_NAME} · 按 F1 设置", f"{APP_NAME} · Press F1 for Settings"))
+
     def _setup_tray(self) -> None:
         if not QSystemTrayIcon.isSystemTrayAvailable():
             log("tray icon: system tray unavailable")
             return
         if self._tray is None:
             self._tray = QSystemTrayIcon(self._load_app_icon(), self)
-            menu = QMenu()
-            menu.addAction("显示主窗口", self._show_from_tray)
-            menu.addAction("设置 (F1)", self.open_settings)
-            menu.addAction("重启投屏服务 (F5)", lambda: self.restart_uxplay("tray"))
-            menu.addAction("刷新 AirPlay 广播（重启 Bonjour）",
-                           lambda: self._refresh_bonjour_and_restart("tray bonjour refresh"))
-            menu.addSeparator()
-            menu.addAction("显示方式：全屏拉伸", lambda: self.set_present("fullscreen"))
-            menu.addAction("显示方式：等比缩放", lambda: self.set_present("fit"))
-            menu.addAction("显示方式：1:1 扩展", lambda: self.set_present("native"))
-            menu.addAction("复制 Mac 客户端下载链接", self._copy_lan_link)
-            menu.addSeparator()
-            menu.addAction("退出", lambda: self.shutdown("tray quit"))
-            self._tray.setContextMenu(menu)
-            self._tray.setToolTip(f"{APP_NAME} · 按 F1 设置")
             self._tray.activated.connect(self._on_tray_activated)
+        self._rebuild_tray_menu()
         self._tray.show()
         log("tray icon shown")
 
@@ -1357,11 +1482,13 @@ class ReceiverWindow(QWidget):
             self._show_from_tray()
 
     def _update_lan_ui(self) -> None:
-        enabled = (self._settings.link_enabled or self._settings.kvm_enabled) and self._settings.lan_share
+        enabled = self._settings.link_enabled and self._settings.lan_share
         if enabled and self._lan.running and not self._shutting_down:
             url = self._lan.url()
-            self._lan_label.setText(
-                f"Mac 伴侣下载页：{url} · 6 位配对码：{self._settings.link_token}")
+            self._lan_label.setText(tr(
+                f"Mac 伴侣下载页：{url} · 6 位配对码：{self._settings.link_token}",
+                f"Mac Companion Download: {url} · Pairing Code: {self._settings.link_token}",
+            ))
             self._lan_label.show()
             self._lan_btn.show()
         else:
@@ -1371,27 +1498,41 @@ class ReceiverWindow(QWidget):
     def _restore_idle_status(self) -> None:
         if self._shutting_down:
             return
-        warn = "" if self._bonjour_ok else "\n⚠ Apple Bonjour 未就绪"
+        warn = "" if self._bonjour_ok else tr(
+            "\n⚠ Apple Bonjour 未就绪", "\n⚠ Apple Bonjour is not ready"
+        )
         if self._mdns_warning:
             warn += self._mdns_warning
-        token_hint = f" · 配对码：{self._settings.link_token}" if self._settings.link_enabled else ""
-        self._status.setText(
+        token_hint = (
+            tr(f" · 配对码：{self._settings.link_token}", f" · Code: {self._settings.link_token}")
+            if self._settings.link_enabled else ""
+        )
+        self._status.setText(tr(
             f"等待 iPad 投屏连接…{warn}\n设备名：{self._settings.device_name}{token_hint}\n"
             f"版本：{APP_VERSION}\n\n"
-            f"按 F1 设置 · {self._settings.link_toggle_key} 控 Mac · F5 重启投屏 · 按 ESC 或 Q 退出")
+            f"按 F1 设置 · {self._settings.link_toggle_key} 控 Mac · F5 重启投屏 · 按 ESC 或 Q 退出",
+            f"Ready for AirPlay Screen Mirroring…{warn}\nDevice: {self._settings.device_name}{token_hint}\n"
+            f"Version: {APP_VERSION}\n\n"
+            f"F1 Settings · {self._settings.link_toggle_key} Control Mac · F5 Restart · ESC / Q Quit",
+        ))
 
     def _copy_lan_link(self) -> None:
         if not self._lan.running:
-            self._status.setText(
-                "局域网分享未开启\n请在 设置 → Mac 控制 中勾选「局域网分享」并保存")
+            self._status.setText(tr(
+                "局域网分享未开启\n请在 设置 → Mac 控制 中勾选「局域网分享」并保存",
+                "LAN sharing is disabled\nEnable it under Settings -> Mac Control and save",
+            ))
             QTimer.singleShot(5000, self._restore_idle_status)
             return
         url = self._lan.url()
         QApplication.clipboard().setText(url)
         log(f"lan share: copied {url}")
-        self._status.setText(
+        self._status.setText(tr(
             f"已复制下载链接\n\n{url}\n\n"
-            f"在 Mac 的浏览器地址栏输入这个网址即可一键下载 .dmg")
+            f"在 Mac 的浏览器地址栏输入这个网址即可一键下载 .dmg",
+            f"Download Link Copied\n\n{url}\n\n"
+            f"Open this URL in Safari/Chrome on your Mac to download the .dmg",
+        ))
         QTimer.singleShot(6000, self._restore_idle_status)
 
     def _show_from_tray(self) -> None:
@@ -1424,24 +1565,30 @@ class ReceiverWindow(QWidget):
             return
         if self._mac_input_active and not self._settings.status_overlay:
             rtt = f" · {self._link_rtt_ms:.0f}ms" if self._link_rtt_ms is not None else ""
-            self._overlay.set_text(f"Mac 控制中{rtt}（按 {self._settings.link_toggle_key} 切回本机）")
+            self._overlay.set_text(tr(
+                f"Mac 控制中{rtt}（按 {self._settings.link_toggle_key} 切回本机）",
+                f"Controlling Mac{rtt} (press {self._settings.link_toggle_key} to return)",
+            ))
             self._overlay.place(self._target_screen())
             if not self._overlay.isVisible():
                 self._overlay.show()
             return
         s = self._settings
-        state = "投屏中" if self._connected else "等待连接"
+        state = tr("投屏中", "Streaming") if self._connected else tr("等待连接", "Waiting")
         if self._connected and self._connected_at is not None:
             secs = max(0, int((datetime.now() - self._connected_at).total_seconds()))
             state += f" {secs // 3600:02d}:{secs % 3600 // 60:02d}:{secs % 60:02d}"
-        size = "原机" if s.video_size == "auto" else s.video_size
-        fps = "默认" if s.fps == 30 else str(s.fps)
+        size = tr("原机", "Auto") if s.video_size == "auto" else s.video_size
+        fps = tr("默认", "Default") if s.fps == 30 else str(s.fps)
         live = ""
         if self._connected and self._live_fps is not None:
-            live = f" · 实测 {self._live_fps:.0f}fps"
+            live = tr(f" · 实测 {self._live_fps:.0f}fps", f" · Live {self._live_fps:.0f}fps")
             if self._live_rtt_ms is not None:
                 live += f"/{self._live_rtt_ms}ms"
-        ctrl = f" · Mac控制中({self._settings.link_toggle_key})" if self._mac_input_active else ""
+        ctrl = tr(
+            f" · Mac控制中({self._settings.link_toggle_key})",
+            f" · Mac Control({self._settings.link_toggle_key})",
+        ) if self._mac_input_active else ""
         self._overlay.set_text(
             f"{s.device_name} · {size} @ {fps}fps{live} · {state}{ctrl}")
         self._overlay.place(self._target_screen())
@@ -1551,7 +1698,6 @@ class ReceiverWindow(QWidget):
             self._mouse_hook.uninstall()
         if self._hook:
             self._hook.uninstall()
-        self._stop_kvm()
         self._link.stop()
         self._lan.stop()
         self._stop_uxplay()
@@ -1569,6 +1715,7 @@ def main() -> int:
         log(f"version: {APP_VERSION}")
         return 0
     settings = load_settings()
+    set_language(settings.language)
     if "--standalone" in sys.argv:
         settings.standalone = True
     no_uxplay = "--no-uxplay" in sys.argv

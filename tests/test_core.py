@@ -23,14 +23,25 @@ from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 import airflow_link  # noqa: E402
 import config  # noqa: E402
-import kvm  # noqa: E402
+import i18n  # noqa: E402
 import lanshare  # noqa: E402
 import link_protocol  # noqa: E402
 import main as airflow_main  # noqa: E402
 import netopt  # noqa: E402
 import netutil  # noqa: E402
+import runtime_ops  # noqa: E402
 from settings_dialog import SettingsDialog  # noqa: E402
 from tools import stream_stats  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _default_test_lang():
+    prev = i18n.current_lang()
+    i18n.set_language("zh")
+    try:
+        yield
+    finally:
+        i18n.set_language(prev)
 
 
 _APP: QApplication | None = None
@@ -134,7 +145,7 @@ def test_config_sanitize_and_load(tmp_path, monkeypatch):
 
     s = config.load_settings()
     assert s.device_name == "iPad-Screen"
-    assert s.video_sink == "auto"
+    assert s.video_sink == "d3d11videosink"
     assert s.fps == 60
     assert s.monitor_index == 0
     assert s.last_ip == ""
@@ -142,25 +153,23 @@ def test_config_sanitize_and_load(tmp_path, monkeypatch):
     assert s.video_quality == "high"
 
 
-def test_settings_dialog_preserves_metadata(tmp_path):
+def test_settings_dialog_preserves_metadata():
     _qapp()
-    fake_exe = tmp_path / "deskflow.exe"
-    fake_exe.write_text("", encoding="utf-8")
-
     s = config.Settings(
+        language="en",
         last_ip="192.168.10.40",
         last_client_ip="192.168.10.68",
         last_client_mac="22:51:05:E8:DA:6E",
         window_rect=[120, 90, 1600, 900],
-        deskflow_path=str(fake_exe),
         video_size="2560x1440",
         video_quality="high",
         fps=120,
     )
     dlg = SettingsDialog(s, is_streaming=False)
     try:
-        assert "自定义路径" in SettingsDialog._deskflow_status(s)
+        assert dlg.lang_combo.currentData() == "en"
         res = dlg.result_settings()
+        assert res.language == "en"
         assert res.last_ip == "192.168.10.40"
         assert res.last_client_ip == "192.168.10.68"
         assert res.last_client_mac == "22:51:05:E8:DA:6E"
@@ -501,7 +510,7 @@ def test_airflow_link_server_roundtrip():
 
 
 def test_companion_script_and_stream_stats(monkeypatch):
-    monkeypatch.setattr(kvm, "local_ip", lambda: "192.168.10.40")
+    monkeypatch.setattr(lanshare, "local_ip", lambda: "192.168.10.40")
     sh = lanshare.build_companion_script(share_port=8123, link_port=24810, link_token="654321")
     assert sh is not None
     assert 'PC_IP="192.168.10.40"' in sh
@@ -515,7 +524,7 @@ def test_companion_script_and_stream_stats(monkeypatch):
     assert "NSLocalNetworkUsageDescription" in sh
     assert "codesign --force --deep --sign -" in sh
 
-    swift_src = kvm.mac_asset_text("AirflowCompanion.swift")
+    swift_src = runtime_ops.mac_asset_text("AirflowCompanion.swift")
     assert swift_src is not None and "AirflowCompanionApp" in swift_src
 
     log_blob = "[2026-12-12 18:02:11] uxplay: " + _SAMPLE_PLIST + "\n[2026-12-12 18:05:00] telemetry: sent=118/120fps rtt=12ms loss=0.000% tx=18.2/190Mbps\n"
@@ -583,12 +592,12 @@ def test_airflow_link_relative_delta_coalescing():
 
 
 def test_swift_and_setup_script_v2110_guards(monkeypatch):
-    monkeypatch.setattr(kvm, "local_ip", lambda: "192.168.10.40")
+    monkeypatch.setattr(lanshare, "local_ip", lambda: "192.168.10.40")
     sh = lanshare.build_companion_script(share_port=8123, link_port=24810, link_token="999999")
     assert sh is not None
     assert "tccutil reset Accessibility com.airflow.companion" in sh
 
-    swift = kvm.mac_asset_text("AirflowCompanion.swift")
+    swift = runtime_ops.mac_asset_text("AirflowCompanion.swift")
     assert swift is not None
     assert "CGWarpMouseCursorPosition" not in swift
     assert "localEventsSuppressionInterval = 0.0" in swift
@@ -753,7 +762,7 @@ def test_lanshare_dmg_and_pairing_page():
 
 
 def test_mac_companion_v300_autodiscovery_and_guards():
-    swift = kvm.mac_asset_text("AirflowCompanion.swift")
+    swift = runtime_ops.mac_asset_text("AirflowCompanion.swift")
     assert swift is not None
     assert "NWBrowser" in swift
     assert "_airflow-link._tcp" in swift
@@ -763,15 +772,13 @@ def test_mac_companion_v300_autodiscovery_and_guards():
     assert "localEventsSuppressionInterval = 0.0" in swift
     assert "mouse_delta" in swift
 
-    sh = kvm.mac_asset_text("setup-companion.sh")
+    sh = runtime_ops.mac_asset_text("setup-companion.sh")
     assert sh is not None
     assert "NSBonjourServices" in sh
-    assert "3.0.1" in sh
+    assert "3.1.0" in sh
 
 
 def test_runtime_ops_onedir_and_mdns_helpers(tmp_path, monkeypatch):
-    import runtime_ops
-
     app_dir = tmp_path / "Airflow"
     internal = app_dir / "_internal"
     ux_exe = internal / "uxplay" / "uxplay.exe"
@@ -784,7 +791,7 @@ def test_runtime_ops_onedir_and_mdns_helpers(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "executable", str(app_dir / "Airflow.exe"), raising=False)
     monkeypatch.setattr(sys, "_MEIPASS", str(internal), raising=False)
-    assert runtime_ops.ensure_uxplay_runtime("3.0.1") == ux_exe
+    assert runtime_ops.ensure_uxplay_runtime("3.1.0") == ux_exe
     assert runtime_ops.resolve_uxplay() == ux_exe
 
 
@@ -924,7 +931,7 @@ def test_ax_trusted_handshake_and_capture_gate(monkeypatch):
 
 
 def test_swift_v301_release_all_and_ax_status():
-    swift = kvm.mac_asset_text("AirflowCompanion.swift")
+    swift = runtime_ops.mac_asset_text("AirflowCompanion.swift")
     assert swift is not None
     assert "release_all" in swift
     assert "releaseAllInputs" in swift
@@ -932,6 +939,91 @@ def test_swift_v301_release_all_and_ax_status():
     assert "pressedKeycodes" in swift
     assert "CGWarpMouseCursorPosition" not in swift
     assert "localEventsSuppressionInterval = 0.0" in swift
+
+
+def test_i18n_language_switching_and_settings_dialog():
+    _qapp()
+    i18n.set_language("en")
+    en_sinks = config.localized_options("video_sink")
+    assert any("Auto" in lbl for lbl, _ in en_sinks)
+    dlg_en = SettingsDialog(config.Settings(language="en"), is_streaming=False)
+    try:
+        assert dlg_en.windowTitle() == "Airflow · Settings"
+    finally:
+        dlg_en.close()
+
+    i18n.set_language("zh")
+    zh_sinks = config.localized_options("video_sink")
+    assert any("自动" in lbl for lbl, _ in zh_sinks)
+    dlg_zh = SettingsDialog(config.Settings(language="zh"), is_streaming=False)
+    try:
+        assert dlg_zh.windowTitle() == "Airflow · 设置"
+    finally:
+        dlg_zh.close()
+
+
+def test_choose_uxplay_port_base_avoids_blocked_7100(monkeypatch):
+    monkeypatch.setattr(runtime_ops, "can_bind_port", lambda _p, _proto="tcp": True)
+    assert runtime_ops.choose_uxplay_port_base(prefer_legacy=True) == 0
+
+    def _blocked_7100(port: int, _proto: str = "tcp") -> bool:
+        return int(port) != 7100
+
+    monkeypatch.setattr(runtime_ops, "can_bind_port", _blocked_7100)
+    assert runtime_ops.choose_uxplay_port_base(prefer_legacy=True) == 17000
+
+
+def test_socket_failed_event_triggers_port_recovery(monkeypatch):
+    evt = airflow_main._classify_uxplay_event("*** ERROR: raop_rtp_mirror initializing socket failed")
+    assert evt["socket_failed"] is True
+
+    _qapp()
+    monkeypatch.setattr(airflow_main, "log", lambda _m: None)
+    monkeypatch.setattr(airflow_main, "save_settings", lambda _s: None)
+    scheduled: list[int] = []
+    monkeypatch.setattr(airflow_main.QTimer, "singleShot", lambda ms, _fn: scheduled.append(ms))
+
+    s = config.Settings(connect_sound=False, tray_enabled=False, status_overlay=False, link_enabled=False)
+    win = airflow_main.ReceiverWindow(s, no_uxplay=True)
+    try:
+        class FakeProc:
+            def __init__(self, text: str):
+                self._data = text.encode("utf-8")
+
+            def readAllStandardOutput(self):
+                return self._data
+
+        win._on_uxplay_output(FakeProc("*** ERROR: raop_rtp_mirror initializing socket failed"))
+        assert win._port_retry_count == 1
+        assert win._port_retry_offset == 100
+        assert scheduled == [500]
+    finally:
+        win._shutting_down = True
+        win._link.stop()
+        win._overlay.close()
+        win.close()
+
+
+def test_lanshare_bilingual_and_zero_deskflow():
+    zh_page = lanshare.render_share_page("192.168.10.40", 8123, 24810, "918273", lang="zh")
+    assert "一键下载 Mac 伴侣" in zh_page
+    assert "deskflow" not in zh_page.lower()
+
+    en_page = lanshare.render_share_page("192.168.10.40", 8123, 24810, "918273", lang="en")
+    assert "Download Mac Companion" in en_page
+    assert "deskflow" not in en_page.lower()
+
+
+def test_swift_v310_bilingual_and_guards():
+    swift = runtime_ops.mac_asset_text("AirflowCompanion.swift")
+    assert swift is not None
+    assert "Locale.preferredLanguages" in swift
+    assert "launched v3.1.0" in swift
+    assert "release_all" in swift
+    assert "releaseAllInputs" in swift
+    assert "axTrusted" in swift
+    assert "NWBrowser" in swift
+    assert "CGWarpMouseCursorPosition" not in swift
 
 
 

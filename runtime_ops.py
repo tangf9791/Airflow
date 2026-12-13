@@ -7,6 +7,7 @@ import os
 import plistlib
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -354,6 +355,62 @@ def find_dnssd_exe() -> str | None:
     return str(sys32) if sys32.is_file() else None
 
 
+def mac_asset_text(filename: str) -> str | None:
+    """读取 mac/ 目录下的资源文件（如 Swift 源码或安装脚本）。"""
+    app_dir = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+    meipass = Path(getattr(sys, "_MEIPASS", app_dir))
+    for base in (app_dir, meipass, Path.cwd()):
+        p = base / "mac" / filename
+        if p.is_file():
+            try:
+                return p.read_text(encoding="utf-8")
+            except OSError:
+                return None
+    return None
+
+
+def can_bind_port(port: int, proto: str = "tcp") -> bool:
+    """探测端口是否可绑定（可准确识别 Hyper-V/WSL 系统保留端口段与进程占用）。"""
+    sock_type = socket.SOCK_STREAM if proto == "tcp" else socket.SOCK_DGRAM
+    sock = socket.socket(socket.AF_INET, sock_type)
+    try:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        sock.bind(("0.0.0.0", int(port)))
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def choose_uxplay_port_base(prefer_legacy: bool = True, start_base: int = 17000) -> int | None:
+    """为 uxplay 选择无冲突的监听端口基准值。
+
+    返回值：
+      * 0    -> 标准 AirPlay 端口（TCP 7000/7001/7100 + UDP 6000/6001/7011）全部可用，传 `-p`
+      * >0   -> 返回空闲高端口基准值 base，传 `-p <base>` 避开 Hyper-V/WSL 保留段
+      * None -> 所有尝试失败，改由系统动态分配（不传 `-p`）
+    """
+    if prefer_legacy and start_base == 17000:
+        tcp_ok = all(can_bind_port(p, "tcp") for p in (7000, 7001, 7100))
+        udp_ok = all(can_bind_port(p, "udp") for p in (6000, 6001, 7011))
+        if tcp_ok and udp_ok:
+            return 0
+    for base in range(max(10000, int(start_base)), 49000, 100):
+        tcp_ok = all(can_bind_port(p, "tcp") for p in (base, base + 1, base + 2))
+        udp_ok = all(can_bind_port(p, "udp") for p in (base, base + 1, base + 2))
+        if tcp_ok and udp_ok:
+            return base
+    return None
+
+
 def check_airplay_mdns(device_name: str, timeout: float = 2.5) -> bool:
     """巡检 _airplay._tcp.local 是否在 Bonjour 广播中可见。"""
     exe = find_dnssd_exe()
@@ -416,6 +473,7 @@ def _classify_uxplay_event(data: str) -> dict:
         "connected": False,
         "disconnected": False,
         "dnssd_failed": False,
+        "socket_failed": False,
         "fps": None,
         "is_fps_only": False,
     }
@@ -437,6 +495,11 @@ def _classify_uxplay_event(data: str) -> dict:
     if ("dnssd_register_raop failed" in data
             or "dnssd_register_airplay failed" in data):
         evt["dnssd_failed"] = True
+    if ("raop_rtp_mirror initializing socket failed" in data
+            or "raop_rtp initializing socket failed" in data
+            or "Error binding" in data
+            or "Unable to bind" in data):
+        evt["socket_failed"] = True
     if ("Connection closed" in data
             or "raop_rtp_mirror->running is no longer true" in data
             or "Output window was closed" in data
@@ -465,6 +528,7 @@ def _classify_uxplay_event(data: str) -> dict:
         and not evt["connected"]
         and not evt["disconnected"]
         and not evt["dnssd_failed"]
+        and not evt["socket_failed"]
     ):
         evt["is_fps_only"] = True
     return evt

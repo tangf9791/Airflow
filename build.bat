@@ -2,7 +2,7 @@
 rem 一键打包脚本：PyInstaller (--onedir) + 便携 ZIP + 可选 Inno Setup 安装器
 setlocal
 cd /d "%~dp0"
-set APP_VER=3.0.1
+set APP_VER=3.1.0
 
 echo [1/4] Installing build dependencies...
 python -m pip install -r requirements-build.txt -q || goto :fail

@@ -80,8 +80,17 @@ def diagnose() -> str:
     code, out = _run(["tasklist", "/FI", "IMAGENAME eq uxplay.exe"])
     lines.append("uxplay 进程：" + ("运行中 ✓" if "uxplay.exe" in out.lower() else "未运行"))
 
-    code, out = _run(["tasklist", "/FI", "IMAGENAME eq deskflow.exe"])
-    lines.append("Deskflow 进程：" + ("运行中 ✓" if "deskflow.exe" in out.lower() else "未运行"))
+    from runtime_ops import can_bind_port, choose_uxplay_port_base
+    if "uxplay.exe" not in out.lower():
+        port_base = choose_uxplay_port_base(prefer_legacy=True)
+        if port_base == 0:
+            lines.append("AirPlay 标准端口（7000/7001/7100）：全部可用 ✓")
+        elif isinstance(port_base, int):
+            lines.append(f"AirPlay 标准端口被系统保留（如 Hyper-V/WSL），将自动避让至端口段 {port_base}+ ✓")
+        else:
+            lines.append("AirPlay 端口探测：默认高端口繁忙（将由系统动态分配）")
+    elif not can_bind_port(7100, "tcp"):
+        lines.append("AirPlay 端口状态：标准视频端口 7100 已被绑定（正在服务或被系统保留）")
 
     try:
         from netopt import detect_vpn_conflicts

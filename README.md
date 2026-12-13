@@ -2,71 +2,107 @@
   <img src="app_icon.png" alt="Airflow Icon" width="128" />
 </p>
 
-# Airflow — Windows AirPlay 镜像接收器 & Mac 原生键鼠伴侣
+<h1 align="center">Airflow</h1>
 
-把 MacBook / iPad 的屏幕无线投到 Windows 电脑上，**零 Mac 端录屏软件、100% 系统原生隔空播放**；配合极简原生 **Airflow Companion**，在 Windows 投屏窗口里直接用同一套鼠标键盘无缝操控 Mac，并自动双向同步剪贴板。
+<p align="center">
+  <b>Turn your Windows PC into a native AirPlay display + wireless Mac KVM.</b><br/>
+  Zero Mac screen-capture agent required · Built-in low-latency keyboard/mouse &amp; clipboard sync · Free &amp; Open Source (MIT)
+</p>
 
----
-
-## v3.0.0 亮点
-
-- **毫秒级极速启动**：从 270MB 单文件改为标准目录安装版（`--onedir` + Windows 安装器）+ 异步后台初始化，告别启动卡顿。
-- **Mac 伴侣一键下载（`.dmg`）+ mDNS 零配置自动发现**：Mac 端通用二进制（Apple Silicon + Intel），双击拖入「应用程序」即可使用，自动发现局域网 Windows 主机，输入 6 位配对码一步连通（零终端操作）。
-- **低延迟 Scheme A 键鼠接管 + 双向剪贴板**：接管期间锁定并隐藏 Windows 光标，250Hz 相对位移透传，支持 Mac 物理键位预设（`Alt→⌘ / Win→⌥ / Ctrl→⌃`）、滚轮自然滚动与灵敏度调节。
-- **AirPlay 发现自愈与防误触保护**：启动后自动巡检 Bonjour mDNS 广播、休眠唤醒自动刷新，并默认限制“仅在投屏画面连接后允许接管键鼠”，避免未投屏时盲控 Mac。
-- **内置网络排障与硬件优化**：自动剔除 FlClash / Tailscale 等虚拟网卡干扰、支持关闭网卡节能/中断节流（P50/P95/P99 测速）。
+<p align="center">
+  <a href="README.md">English</a> | <a href="README.zh-CN.md">简体中文</a>
+</p>
 
 ---
 
-## 三步快速上手
+## Why Airflow?
 
-### 1. 安装并运行 Windows 端
+Many people work across both a **Windows desktop** and a **MacBook / iPad**, yet end up either buying extra capture cards/dongles or dedicating their main Windows monitor solely to a separate input source.
 
-从 [Releases](https://github.com/tangf9791/Airflow/releases) 下载：
-- 推荐：`Airflow-v*-win64-setup.exe`（标准安装向导）
-- 或便携包：`Airflow-v*-win64-portable.zip`（解压运行 `Airflow.exe`）
+Airflow opens macOS/iPadOS **native AirPlay mirroring** right inside a clean Windows window (or fullscreen monitor) and pairs it with **Airflow Companion** — a tiny native Swift menu-bar helper on macOS — so you can seamlessly control Mac with your Windows keyboard & mouse and share clipboards, while switching back to Windows with a single hotkey.
 
-首次运行会自动安装 Apple Bonjour（弹出 UAC 请点「是」），并将内置 `uxplay` 加入防火墙放行规则。
-
-### 2. 开启隔空播放投屏
-
-在 iPad 或 MacBook 控制中心点击 **「屏幕镜像」**，选择 **iPad-Screen**（可在设置中修改名称）。
-
-### 3. （可选）Mac 键鼠无线控屏
-
-1. 从 [Releases](https://github.com/tangf9791/Airflow/releases)（或 Windows 端按 **F3** 打开局域网下载页）下载 **`Airflow-Companion-universal.dmg`**；
-2. 双击打开并将 **Airflow Companion** 拖入 **Applications（应用程序）**；
-   > 首次打开若 macOS 提示“无法验证开发者”，前往「系统设置 → 隐私与安全性」底部点一次 **「仍要打开」** 即可。
-3. 打开后会自动扫描同网段 Windows 主机，按提示输入 Windows 端显示的 **6 位配对口令**，并在系统设置中勾选「辅助功能」与「本地网络」权限；
-4. 投屏连接后，点击画面或按 **F4** 即可在 Windows 上直接操控 Mac（再按 **F4** 或切换窗口自动释放回本机）。
+| Feature | Airflow (v3.1) | Generic AirPlay Receivers | Parsec / Sunshine | Standalone Software KVM |
+| --- | --- | --- | --- | --- |
+| **Mac Screen Capture App** | Not needed (100% Native AirPlay) | Not needed | Requires host server | Does not mirror video |
+| **Keyboard & Mouse Back-Control** | Built-in (`F4` toggle, 250Hz delta) | None | Built-in | Requires separate setup |
+| **Two-Way Clipboard Sync** | Automatic | None | Partial | Supported |
+| **Keymap Presets (Windows → Mac)** | `Alt→⌘ / Win→⌥ / Ctrl→⌃` + more | N/A | Manual | Manual |
+| **Hyper-V / WSL Port Conflict Guard** | Automatic pre-flight + recovery | Often black-screens | N/A | N/A |
+| **Price & License** | **Free & Open Source (MIT)** | Usually Paid ($15–$40) | Freemium / Closed | Varies |
 
 ---
 
-## 快捷键
+## v3.1.0 Highlights
 
-| 按键 | 作用 |
+- **Smart Hyper-V / WSL Port Avoidance**: Probes TCP `7000/7001/7100` & UDP `6000/6001/7011` at startup and auto-switches away from Windows `excludedportrange` reservations (fixing post-reboot black screens on Hyper-V/WSL machines).
+- **Full ZH / EN Bilingual Experience**: Follows OS language automatically (`Auto` / `简体中文` / `English`) across Windows UI, tray menu, status overlay, LAN sharing web page, and `Airflow Companion.app`.
+- **Clean Architecture (Deskflow Removed)**: Dropped legacy third-party KVM bundles for a smaller footprint and zero-confusion setup powered natively by `Airflow Companion`.
+- **Lower-Latency D3D11 Default & Sub-Second Startup**: `--onedir` distribution with async Bonjour/firewall initialization and `d3d11videosink` by default.
+- **Safety & Reliability Guards**: Real-time macOS Accessibility (`AXIsProcessTrusted`) status handshake, matched-only hook key releases + `release_all` on exit (zero stuck keys), stream-gated capture protection, and mDNS sleep/wake recovery.
+
+---
+
+## 3-Step Quick Start
+
+### 1. Install Airflow on Windows
+
+Download from [Releases](https://github.com/tangf9791/Airflow/releases):
+- **Recommended**: `Airflow-v*-win64-setup.exe` (Windows Installer)
+- **Portable**: `Airflow-v*-win64-portable.zip` (extract and run `Airflow.exe`)
+
+On first launch, Airflow silently installs Apple Bonjour (accept the UAC prompt) and adds Windows Firewall inbound rules for `uxplay` and `Airflow Link`.
+
+### 2. Mirror from Mac or iPad
+
+Open **Control Center → Screen Mirroring** on your MacBook or iPad and choose **`iPad-Screen`** (customizable in Settings `F1`).
+
+### 3. *(Optional)* Control Mac with Your Windows Keyboard & Mouse
+
+1. Download **`Airflow-Companion-universal.dmg`** from [Releases](https://github.com/tangf9791/Airflow/releases) — or press **F3** in Airflow to open the LAN download & pairing page.
+2. Drag **Airflow Companion** into **Applications** and launch it.
+   > First launch note: if macOS warns about an unidentified developer (ad-hoc signed), go to **System Settings → Privacy & Security** and click **Open Anyway** once.
+3. It auto-discovers your Windows PC via Bonjour (`_airflow-link._tcp`). Enter the **6-digit pairing code** shown in Airflow and grant **Accessibility** + **Local Network** permissions when prompted.
+4. Once AirPlay is streaming, click the video window or press **F4** to control macOS (press **F4** again or `Alt+Tab` to return to Windows).
+
+---
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
 | --- | --- |
-| **F1** | 打开设置面板（视频 / 显示 / Mac 控制 / 常规） |
-| **F2** | 切换显示方式（全屏拉伸 ↔ 等比缩放 ↔ 1:1 扩展屏） |
-| **F3** | 复制局域网下载链接（`.dmg` 下载与配对页） |
-| **F4** | 接管 / 释放 Mac 键鼠（可在设置改为右 Ctrl / 右 Alt 等） |
-| **F5** | 重启投屏服务 |
-| **ESC / Q** | 安全退出 Airflow 并清理子进程与隐藏光标 |
+| **F1** | Open Settings (`Video` / `Display` / `Mac Control` / `General` & Language) |
+| **F2** | Cycle presentation mode (`Fullscreen Stretch` ↔ `Aspect Fit` ↔ `Extended 1:1`) |
+| **F3** | Copy LAN Companion download & pairing URL |
+| **F4** | Toggle Mac keyboard & mouse control *(configurable: Right Ctrl / Right Alt / etc.)* |
+| **F5** | Restart AirPlay receiver |
+| **ESC / Q** | Quit Airflow cleanly and restore cursor / held keys |
 
 ---
 
-## 常见问题
+## Troubleshooting
 
-- **iPad / Mac 搜不到设备**：确认在同一局域网且代理软件（如 FlClash TUN）已绕行 `192.168.0.0/16`、`224.0.0.0/4` 与 `*.local`；可在系统托盘右键点击 **「刷新 AirPlay 广播（重启 Bonjour）」**。
-- **Mac 端提示辅助功能已勾选但无法移动鼠标**：多为重签/升级后 TCC 缓存失效，在「系统设置 → 隐私与安全性 → 辅助功能」中用 `-` 移除再重新添加即可。
-- **实时遥测 & 日志**：`%TEMP%\Airflow.log`（Mac 伴侣日志在 `/tmp/airflow-companion.log`）。
+- **Mac/iPad cannot discover Airflow on LAN**:
+  - Ensure both devices share the same subnet/Wi-Fi.
+  - If you run proxy/VPN TUN software (e.g., FlClash, Clash Verge, Tailscale), bypass LAN CIDR (`192.168.0.0/16`, `10.0.0.0/8`), multicast (`224.0.0.0/4`), and `*.local`.
+  - Right-click the tray icon → **Refresh AirPlay (Restart Bonjour)**.
+- **Screen connects ("Streaming") but stays black after Windows reboot**:
+  - Windows Hyper-V / WSL sometimes reserves TCP `7100`. Airflow v3.1.0 automatically detects excluded ports before launch and falls back to an available `-p <base>` range.
+- **Accessibility checked on Mac but clicks/keys do nothing**:
+  - After replacing `Airflow Companion.app`, macOS TCC can keep a stale signature grant. In **System Settings → Privacy & Security → Accessibility**, select `Airflow Companion`, click **`-`** to remove it, then click **`+`** to re-add it.
+- **Logs**: Windows `%TEMP%\Airflow.log` · macOS `/tmp/airflow-companion.log`.
 
 ---
 
-## 文档与许可
+## Roadmap
 
-- 架构与 CI/CD 说明：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- 构建与开发指南：[DEVELOPING.md](DEVELOPING.md)
-- 更新日志：[CHANGELOG.md](CHANGELOG.md)
-- 开源许可：[MIT](LICENSE)
-- 致谢：[UxPlay](https://github.com/FDH2/UxPlay)（GPL-3.0）、[yztshh/Uxplay-airplay](https://github.com/yztshh/Uxplay-airplay)、[Deskflow](https://github.com/deskflow/deskflow)（GPL-3.0）
+- **v4.0 (Planned)**: Optional ultra-low-latency direct capture channel (`ScreenCaptureKit` + `VideoToolbox` hardware H.265/HEVC over UDP) directly inside `Airflow Companion` as an opt-in "Turbo Mode" alongside zero-install AirPlay.
+
+---
+
+## Documentation & Credits
+
+- Architecture & CI/CD: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- Building from source: [DEVELOPING.md](DEVELOPING.md)
+- Changelog: [CHANGELOG.md](CHANGELOG.md)
+- License: [MIT](LICENSE)
+- Credits: [UxPlay](https://github.com/FDH2/UxPlay) (GPL-3.0), [yztshh/Uxplay-airplay](https://github.com/yztshh/Uxplay-airplay)

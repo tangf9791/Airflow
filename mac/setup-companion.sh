@@ -56,7 +56,7 @@ cat > "$PLIST_PATH" <<EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>3.0.1</string>
+  <string>3.1.0</string>
   <key>LSUIElement</key>
   <true/>
   <key>NSBonjourServices</key>

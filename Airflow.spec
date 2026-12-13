@@ -12,7 +12,6 @@ a = Analysis(
         ('uxplay', 'uxplay'),
         ('app_icon.ico', '.'),
         ('app_icon.png', '.'),
-        ('deskflow-portable.zip', '.'),
         ('mac', 'mac'),
     ],
     hiddenimports=['PyQt6.QtCore', 'PyQt6.QtGui', 'PyQt6.QtWidgets'],
