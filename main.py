@@ -24,8 +24,8 @@ from pathlib import Path
 from PyQt6.QtCore import QProcess, QProcessEnvironment, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QGuiApplication, QIcon, QPixmap
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QDialog, QHBoxLayout, QLabel, QMenu, QPushButton,
-    QSystemTrayIcon, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QDialog, QFrame, QHBoxLayout, QLabel, QMenu,
+    QPushButton, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
 from airflow_link import AirflowLinkServer
@@ -43,6 +43,7 @@ from runtime_ops import (
     bonjour_installed,
     check_airplay_mdns,
     choose_uxplay_port_base,
+    choose_uxplay_ports,
     ensure_bonjour_running,
     ensure_firewall_rule,
     ensure_link_firewall_rule,
@@ -53,6 +54,7 @@ from runtime_ops import (
     kill_orphan_uxplay,
     resolve_uxplay,
     restart_bonjour,
+    run_health_check,
     runtime_dir,
 )
 from settings_dialog import SettingsDialog
@@ -326,12 +328,21 @@ class ReceiverWindow(QWidget):
         self._chooser = None
         self._port_retry_offset: int = 0
         self._port_retry_count: int = 0
+        self._uxplay_ready: bool = False
+        self._uxplay_launched_at: float = 0.0
+        self._port_plan: dict = {
+            "args": [], "tcp": (), "udp": (), "control_port": 0, "relocated": [], "mode": "legacy",
+        }
+        self._health: dict = {}
+        self._health_checking: bool = False
+        self._last_health_sig: str = ""
         self._lan = LanShare()
         self._link = AirflowLinkServer(self, log_fn=log)
         self._link.connected_changed.connect(self._on_link_connected_changed)
         self._link.clipboard_received.connect(self._on_remote_clipboard_received)
         self._link.rtt_updated.connect(self._on_link_rtt_updated)
         self._link.ax_trusted_changed.connect(self._on_link_ax_trusted_changed)
+        self._link.mac_airplay_names_changed.connect(self._on_mac_airplay_names_changed)
         self._bonjour_ok = True
         self._mdns_warning = ""
         self._startup_worker: _StartupWorker | None = None
@@ -342,50 +353,132 @@ class ReceiverWindow(QWidget):
         self._cursor_idle_since = time.monotonic()
 
         self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
-        self.setStyleSheet("background-color: #000000;")
+        self.setStyleSheet(
+            "ReceiverWindow { background-color: #090b10; }"
+            "QFrame#idleCard { background:#11151d; border:1px solid #242c3d; border-radius:16px; }"
+            "QFrame#healthBox { background:#0c0f16; border:1px solid #1d2433; border-radius:10px; }"
+            "QPushButton#primaryBtn { color:#fff; background:#3d5afe; border:none;"
+            " border-radius:8px; padding:8px 14px; font-size:13px; font-weight:600; }"
+            "QPushButton#primaryBtn:hover { background:#5668ff; }"
+            "QPushButton#ghostBtn { color:#cbd5e1; background:#1a2232; border:1px solid #2b354b;"
+            " border-radius:8px; padding:8px 14px; font-size:13px; }"
+            "QPushButton#ghostBtn:hover { background:#232d42; border-color:#3d4d6b; }"
+        )
         self.setWindowIcon(self._load_app_icon())
 
-        self._icon_label = QLabel(self)
+        self._idle_panel = QFrame(self)
+        self._idle_panel.setObjectName("idleCard")
+        self._idle_panel.setMaximumWidth(680)
+        card = QVBoxLayout(self._idle_panel)
+        card.setContentsMargins(26, 22, 26, 22)
+        card.setSpacing(14)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(14)
+        self._icon_label = QLabel(self._idle_panel)
         self._icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._icon_label.setStyleSheet("background:transparent;")
-        pm = self._load_app_pixmap(72)
+        pm = self._load_app_pixmap(64)
         if not pm.isNull():
             self._icon_label.setPixmap(pm)
+        hdr.addWidget(self._icon_label)
 
-        self._status = QLabel(self)
-        self._status.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._status.setStyleSheet(
-            "color:#c9c9c9; font-size:22px; font-family:'Microsoft YaHei';"
-            " background:transparent;"
+        title_col = QVBoxLayout()
+        title_col.setSpacing(3)
+        self._brand_title = QLabel(f"{APP_NAME} {APP_VERSION}", self._idle_panel)
+        self._brand_title.setStyleSheet(
+            "color:#f8fafc; font-size:21px; font-weight:700;"
+            " font-family:'Microsoft YaHei'; background:transparent;"
         )
-        self._lan_label = QLabel(self)
-        self._lan_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._lan_label.setStyleSheet(
-            "color:#7dd3fc; font-size:18px; font-family:'Microsoft YaHei';")
-        self._lan_label.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse)
-        self._lan_label.hide()
+        self._device_sub = QLabel(self._idle_panel)
+        self._device_sub.setStyleSheet(
+            "color:#94a3b8; font-size:13px; font-family:'Microsoft YaHei'; background:transparent;"
+        )
+        title_col.addWidget(self._brand_title)
+        title_col.addWidget(self._device_sub)
+        hdr.addLayout(title_col)
+        hdr.addStretch()
 
-        self._lan_btn = QPushButton(tr("复制下载链接（F3）", "Copy Companion Link (F3)"), self)
+        self._overall_pill = QLabel(self._idle_panel)
+        self._overall_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hdr.addWidget(self._overall_pill)
+        card.addLayout(hdr)
+
+        self._status = QLabel(self._idle_panel)
+        self._status.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._status.setWordWrap(True)
+        self._status.setStyleSheet(
+            "color:#cbd5e1; font-size:14px; font-family:'Microsoft YaHei';"
+            " background:transparent; line-height:1.45;"
+        )
+        card.addWidget(self._status)
+
+        health_box = QFrame(self._idle_panel)
+        health_box.setObjectName("healthBox")
+        hbox = QVBoxLayout(health_box)
+        hbox.setContentsMargins(14, 12, 14, 12)
+        hbox.setSpacing(8)
+        self._chk_engine_name, self._chk_engine_dot, self._chk_engine_val = self._make_health_row(health_box, hbox)
+        self._chk_bonjour_name, self._chk_bonjour_dot, self._chk_bonjour_val = self._make_health_row(health_box, hbox)
+        self._chk_network_name, self._chk_network_dot, self._chk_network_val = self._make_health_row(health_box, hbox)
+        self._chk_link_name, self._chk_link_dot, self._chk_link_val = self._make_health_row(health_box, hbox)
+        card.addWidget(health_box)
+
+        self._lan_label = QLabel(self._idle_panel)
+        self._lan_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._lan_label.setWordWrap(True)
+        self._lan_label.setStyleSheet(
+            "color:#7dd3fc; font-size:13px; font-family:'Microsoft YaHei'; background:transparent;"
+        )
+        self._lan_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._lan_label.hide()
+        card.addWidget(self._lan_label)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(10)
+        self._repair_btn = QPushButton(self._idle_panel)
+        self._repair_btn.setObjectName("ghostBtn")
+        self._repair_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._repair_btn.clicked.connect(lambda: self._refresh_bonjour_and_restart("dashboard repair"))
+
+        self._check_btn = QPushButton(self._idle_panel)
+        self._check_btn.setObjectName("ghostBtn")
+        self._check_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._check_btn.clicked.connect(lambda: self._run_health_check(force=True))
+
+        self._settings_btn = QPushButton(self._idle_panel)
+        self._settings_btn.setObjectName("ghostBtn")
+        self._settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._settings_btn.clicked.connect(self.open_settings)
+
+        self._lan_btn = QPushButton(self._idle_panel)
+        self._lan_btn.setObjectName("primaryBtn")
         self._lan_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._lan_btn.setFixedWidth(240)
-        self._lan_btn.setStyleSheet(
-            "QPushButton{color:#fff;background:#3d5afe;border:none;"
-            "border-radius:8px;padding:8px 18px;font-size:15px;}"
-            "QPushButton:hover{background:#5668ff;}")
         self._lan_btn.hide()
         self._lan_btn.clicked.connect(self._copy_lan_link)
+
+        actions.addWidget(self._repair_btn)
+        actions.addWidget(self._check_btn)
+        actions.addWidget(self._settings_btn)
+        actions.addStretch()
+        actions.addWidget(self._lan_btn)
+        card.addLayout(actions)
+
+        self._shortcut_hint = QLabel(self._idle_panel)
+        self._shortcut_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._shortcut_hint.setWordWrap(True)
+        self._shortcut_hint.setStyleSheet(
+            "color:#64748b; font-size:12px; font-family:'Microsoft YaHei'; background:transparent;"
+        )
+        card.addWidget(self._shortcut_hint)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 24, 24, 24)
         layout.addStretch()
-        layout.addWidget(self._icon_label, alignment=Qt.AlignmentFlag.AlignHCenter)
-        layout.addSpacing(14)
-        layout.addWidget(self._status)
-        layout.addSpacing(14)
-        layout.addWidget(self._lan_label)
-        layout.addWidget(self._lan_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
+        layout.addWidget(self._idle_panel, alignment=Qt.AlignmentFlag.AlignHCenter)
         layout.addStretch()
+
+        self._apply_dashboard_labels()
 
         self._embed_timer = QTimer(self)
         self._embed_timer.setInterval(500)
@@ -403,6 +496,310 @@ class ReceiverWindow(QWidget):
         self._cursor_timer = QTimer(self)
         self._cursor_timer.setInterval(200)
         self._cursor_timer.timeout.connect(self._tick_cursor)
+
+        self._health_timer = QTimer(self)
+        self._health_timer.setInterval(15000)
+        self._health_timer.timeout.connect(self._on_health_timer)
+
+    @staticmethod
+    def _make_health_row(parent: QWidget, box_layout: QVBoxLayout) -> tuple[QLabel, QLabel, QLabel]:
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        dot = QLabel("●", parent)
+        dot.setFixedWidth(14)
+        dot.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        dot.setStyleSheet("color:#64748b; font-size:12px; background:transparent;")
+        name = QLabel(parent)
+        name.setFixedWidth(128)
+        name.setStyleSheet(
+            "color:#94a3b8; font-size:12.5px; font-weight:600;"
+            " font-family:'Microsoft YaHei'; background:transparent;"
+        )
+        val = QLabel(parent)
+        val.setWordWrap(True)
+        val.setStyleSheet(
+            "color:#cbd5e1; font-size:12.5px; font-family:'Microsoft YaHei'; background:transparent;"
+        )
+        row.addWidget(dot)
+        row.addWidget(name)
+        row.addWidget(val, stretch=1)
+        box_layout.addLayout(row)
+        return name, dot, val
+
+    def _apply_dashboard_labels(self) -> None:
+        self._device_sub.setText(tr(
+            f"AirPlay 接收名：{self._settings.device_name}",
+            f"AirPlay Receiver Name: {self._settings.device_name}",
+        ))
+        self._chk_engine_name.setText(tr("AirPlay 引擎", "AirPlay Engine"))
+        self._chk_bonjour_name.setText(tr("Bonjour 广播", "Discovery"))
+        self._chk_network_name.setText(tr("网络与防火墙", "Network"))
+        self._chk_link_name.setText(tr("Mac 伴侣", "Mac Companion"))
+        self._repair_btn.setText(tr("刷新广播 / 修复", "Refresh & Repair"))
+        self._check_btn.setText(tr("立即体检", "Health Check"))
+        self._settings_btn.setText(tr("设置 (F1)", "Settings (F1)"))
+        self._lan_btn.setText(tr("复制伴侣链接 (F3)", "Copy Companion Link (F3)"))
+        self._shortcut_hint.setText(tr(
+            f"F1 设置 · F2 画面比例 · {self._settings.link_toggle_key} 控 Mac · F5 重启投屏 · ESC / Q 退出",
+            f"F1 Settings · F2 Fit · {self._settings.link_toggle_key} Control Mac · F5 Restart · ESC / Q Quit",
+        ))
+        self._refresh_health_ui()
+
+    @staticmethod
+    def _set_row_state(dot: QLabel, val: QLabel, state: str, text: str) -> None:
+        colors = {
+            "ok": ("#34d399", "#cbd5e1"),
+            "starting": ("#60a5fa", "#93c5fd"),
+            "warn": ("#fbbf24", "#fde68a"),
+            "error": ("#f87171", "#fca5a5"),
+            "idle": ("#64748b", "#94a3b8"),
+        }
+        dot_c, txt_c = colors.get(state, colors["idle"])
+        dot.setStyleSheet(f"color:{dot_c}; font-size:12px; background:transparent;")
+        val.setStyleSheet(
+            f"color:{txt_c}; font-size:12.5px; font-family:'Microsoft YaHei'; background:transparent;"
+        )
+        val.setText(text)
+
+    def _set_pill_state(self, state: str) -> None:
+        pills = {
+            "ok": (tr("已就绪", "Ready"), "#064e3b", "#6ee7b7", "#059669"),
+            "starting": (tr("初始化中", "Starting"), "#1e3a8a", "#93c5fd", "#2563eb"),
+            "warn": (tr("存在告警", "Attention"), "#78350f", "#fcd34d", "#d97706"),
+            "error": (tr("需要处理", "Issue"), "#7f1d1d", "#fca5a5", "#dc2626"),
+        }
+        label, bg, fg, bd = pills.get(state, pills["starting"])
+        self._overall_pill.setText(label)
+        self._overall_pill.setStyleSheet(
+            f"background:{bg}; color:{fg}; border:1px solid {bd};"
+            " border-radius:11px; padding:4px 12px; font-size:12px; font-weight:700;"
+            " font-family:'Microsoft YaHei';"
+        )
+
+    def _refresh_health_ui(self) -> None:
+        h = self._health or {}
+        relocated = self._port_plan.get("relocated") or []
+        ctrl = int(self._port_plan.get("control_port") or 0)
+        proc_running = self._proc is not None and self._proc.state() != QProcess.ProcessState.NotRunning
+
+        if self._no_uxplay:
+            eng_state = "ok"
+            eng_txt = tr("测试模式（已跳过 uxplay 引擎）", "Test mode (uxplay skipped)")
+        elif (h and h.get("engine") == "error") or (self._proc is None and not self._restarting and self._uxplay_launched_at > 0):
+            eng_state = "error"
+            eng_txt = tr("uxplay 未运行（请点「刷新广播 / 修复」或按 F5）", "Engine stopped (click Refresh & Repair or press F5)")
+        elif not self._uxplay_ready:
+            eng_state = "starting"
+            eng_txt = tr("正在加载解码器并初始化端口（首次约 15~30 秒）…", "Loading decoders & binding sockets…")
+        elif h and h.get("engine") == "warn":
+            eng_state = "warn"
+            eng_txt = tr(
+                f"TCP {ctrl} 端口探测无响应（建议按 F5 重启）",
+                f"TCP {ctrl} unreachable (try pressing F5)",
+            )
+        elif relocated:
+            rel_str = ",".join(str(p) for p in relocated)
+            eng_state = "ok"
+            eng_txt = tr(
+                f"已就绪 · TCP {ctrl or 7001}（已避开保留端口 {rel_str}）",
+                f"Ready · TCP {ctrl or 7001} (avoided blocked {rel_str})",
+            )
+        elif proc_running or self._uxplay_ready:
+            eng_state = "ok"
+            eng_txt = tr(
+                f"已就绪 · 标准端口 TCP {ctrl or 7001}",
+                f"Ready · Standard port TCP {ctrl or 7001}",
+            )
+        else:
+            eng_state = "starting"
+            eng_txt = tr("准备启动 AirPlay 引擎…", "Preparing AirPlay engine…")
+        self._set_row_state(self._chk_engine_dot, self._chk_engine_val, eng_state, eng_txt)
+
+        mac_names = self._link.peer_airplay_names
+        mac_seen: bool | None = None
+        if self._link.is_connected and mac_names is not None:
+            dev_low = self._settings.device_name.lower()
+            mac_seen = any(dev_low in n.lower() for n in mac_names)
+
+        b_state = h.get("bonjour_state", "RUNNING" if self._bonjour_ok else "UNKNOWN")
+        mdns = h.get("mdns") or {}
+        if not self._bonjour_ok or (h and b_state != "RUNNING"):
+            bon_state = "error"
+            bon_txt = tr(
+                f"Bonjour 服务异常（{b_state}）· 点「刷新广播 / 修复」",
+                f"Bonjour service {b_state} · click Refresh & Repair",
+            )
+        elif not self._no_uxplay and not self._uxplay_ready:
+            bon_state = "starting"
+            bon_txt = tr("等待引擎端口就绪后发布 mDNS…", "Waiting for engine before advertising…")
+        elif h and not mdns.get("ok", True):
+            bon_state = "warn"
+            bon_txt = tr(
+                "本机 dns-sd 未检测到完整 AirPlay 广播 · 建议刷新广播",
+                "Incomplete mDNS on dns-sd · try Refresh & Repair",
+            )
+        elif mac_seen is False:
+            bon_state = "warn"
+            bon_txt = tr(
+                "PC 已注册，但 Mac 暂未发现（多因代理 TUN 抢占组播或不同网段）",
+                "Advertised locally, NOT visible from Mac (check TUN/subnet)",
+            )
+        elif mac_seen is True:
+            bon_state = "ok"
+            bon_txt = tr(
+                "mDNS 广播正常 · Mac 已实时发现 ✓",
+                "mDNS active · Visible on Mac ✓",
+            )
+        elif h:
+            bon_state = "ok"
+            bon_txt = tr(
+                "_airplay._tcp 与 _raop._tcp 已注册 ✓",
+                "_airplay._tcp & _raop._tcp registered ✓",
+            )
+        else:
+            bon_state = "starting"
+            bon_txt = tr("正在校验 Bonjour mDNS 广播…", "Verifying Bonjour mDNS advertisement…")
+        self._set_row_state(self._chk_bonjour_dot, self._chk_bonjour_val, bon_state, bon_txt)
+
+        lan_ip = (h.get("lan_ip") if h else "") or self._settings.last_ip or local_ip()
+        mc = (h.get("multicast") or {}) if h else {}
+        fw_ok = h.get("firewall_ok", True) if h else True
+        if not lan_ip:
+            net_state = "error"
+            net_txt = tr("未检测到物理局域网 IP（请检查网线或 Wi-Fi）", "No physical LAN IPv4 detected")
+        elif mc.get("conflict"):
+            net_state = "warn"
+            net_txt = tr(
+                f"{lan_ip} · ⚠ {mc.get('hijacker_ip')} 抢占组播路由（建议代理 TUN 绕行 224.0.0.0/4）",
+                f"{lan_ip} · ⚠ {mc.get('hijacker_ip')} hijacks 224.0.0.0/4 multicast (bypass TUN)",
+            )
+        elif h and not fw_ok:
+            net_state = "warn"
+            net_txt = tr(
+                f"{lan_ip} · ⚠ uxplay 防火墙放行规则未就绪",
+                f"{lan_ip} · ⚠ uxplay firewall rule missing",
+            )
+        elif h:
+            net_state = "ok"
+            net_txt = tr(f"{lan_ip} · 防火墙与组播路由正常 ✓", f"{lan_ip} · Firewall & multicast OK ✓")
+        else:
+            net_state = "starting"
+            net_txt = tr(f"{lan_ip} · 正在检测防火墙与组播路由…", f"{lan_ip} · Checking firewall & multicast…")
+        self._set_row_state(self._chk_network_dot, self._chk_network_val, net_state, net_txt)
+
+        if not self._settings.link_enabled:
+            lnk_state = "idle"
+            lnk_txt = tr("Mac 伴侣服务已关闭", "Mac Companion service disabled")
+        elif self._link.is_connected:
+            if not self._link.peer_ax_trusted:
+                lnk_state = "warn"
+                lnk_txt = tr(
+                    f"已连接 {self._link.peer_label}（⚠ Mac 辅助功能未生效）",
+                    f"Connected {self._link.peer_label} (⚠ Accessibility inactive)",
+                )
+            else:
+                rtt = f" · {self._link_rtt_ms:.1f}ms" if self._link_rtt_ms is not None else ""
+                lnk_state = "ok"
+                lnk_txt = tr(
+                    f"已连接 {self._link.peer_label}{rtt} · 按 {self._settings.link_toggle_key} 控 Mac",
+                    f"Connected {self._link.peer_label}{rtt} · press {self._settings.link_toggle_key} to control",
+                )
+        else:
+            lnk_state = "idle"
+            lnk_txt = tr(
+                f"等待连接 · 配对码 {self._settings.link_token}",
+                f"Waiting · Pairing code {self._settings.link_token}",
+            )
+        self._set_row_state(self._chk_link_dot, self._chk_link_val, lnk_state, lnk_txt)
+
+        states = [eng_state, bon_state, net_state]
+        if "error" in states:
+            overall = "error"
+        elif "starting" in states:
+            overall = "starting"
+        elif "warn" in states:
+            overall = "warn"
+        else:
+            overall = "ok"
+        self._set_pill_state(overall)
+
+    def _on_mac_airplay_names_changed(self, names: list) -> None:
+        dev_low = self._settings.device_name.lower()
+        seen = any(dev_low in str(n).lower() for n in names)
+        log(f"health: mac airplay visibility seen={seen} candidates={names}")
+        self._refresh_health_ui()
+
+    def _on_health_timer(self) -> None:
+        if (self._shutting_down or self._connected or self._no_uxplay
+                or self._dialog_open or not self._uxplay_ready):
+            return
+        self._run_health_check(force=False)
+
+    def _check_startup_timeout(self) -> None:
+        if self._shutting_down or self._connected or self._uxplay_ready or self._no_uxplay:
+            return
+        proc_running = self._proc is not None and self._proc.state() != QProcess.ProcessState.NotRunning
+        if proc_running:
+            log("health: uxplay still initializing after 45s")
+            self._status.setText(tr(
+                "uxplay 引擎初始化超时（仍在等待就绪）· 请检查网络诊断或点击「刷新广播 / 修复」",
+                "uxplay engine initialization taking too long · Click Refresh & Repair or F1",
+            ))
+            self._run_health_check(force=True)
+
+    def _run_health_check(self, force: bool = False) -> None:
+        if self._shutting_down or self._no_uxplay or self._health_checking:
+            return
+        if not force and self._connected:
+            return
+        self._health_checking = True
+        self._check_btn.setEnabled(False)
+        name = self._settings.device_name
+        ctrl = int(self._port_plan.get("control_port") or 0)
+        ux_exe = resolve_uxplay()
+        ux_running = self._proc is not None and self._proc.state() != QProcess.ProcessState.NotRunning
+        ux_ready = self._uxplay_ready
+        lan_ip = local_ip()
+
+        worker = _FuncWorker(
+            lambda: run_health_check(name, ctrl, ux_exe, ux_running, ux_ready, lan_ip=lan_ip)
+        )
+        self._bg_workers.add(worker)
+
+        def _on_done(res) -> None:
+            self._bg_workers.discard(worker)
+            worker.wait(1000)
+            worker.deleteLater()
+            self._health_checking = False
+            self._check_btn.setEnabled(True)
+            if self._shutting_down or not isinstance(res, dict):
+                return
+            self._health = res
+            self._bonjour_ok = res.get("bonjour_state") == "RUNNING"
+            mdns_ok = bool((res.get("mdns") or {}).get("ok", True))
+            if self._uxplay_ready and self._bonjour_ok and not mdns_ok:
+                self._mdns_warning = tr(
+                    "\n⚠ 未检测到 AirPlay 广播（可点「刷新广播 / 修复」或按 F5）",
+                    "\n⚠ AirPlay mDNS incomplete (click Refresh & Repair or press F5)",
+                )
+            elif mdns_ok:
+                self._mdns_warning = ""
+            mc = res.get("multicast") or {}
+            sig = f"{res.get('overall')}|{res.get('engine')}|{res.get('bonjour_state')}|{mdns_ok}|{mc.get('conflict')}|{res.get('firewall_ok')}"
+            if sig != self._last_health_sig:
+                self._last_health_sig = sig
+                log(
+                    f"health: overall={res.get('overall')} engine={res.get('engine')} "
+                    f"port_ok={res.get('port_ok')} bonjour={res.get('bonjour_state')} "
+                    f"mdns_ok={mdns_ok} fw_ok={res.get('firewall_ok')} "
+                    f"mcast_conflict={mc.get('conflict')} ({mc.get('hijacker_ip', '')})"
+                )
+            if not self._connected:
+                self._restore_idle_status()
+            self._refresh_health_ui()
+
+        worker.done.connect(_on_done)
+        worker.start()
 
     def _uxplay_pid(self) -> int:
         if self._proc and self._proc.state() != QProcess.ProcessState.NotRunning:
@@ -429,6 +826,7 @@ class ReceiverWindow(QWidget):
         self._setup_tray()
         self._overlay_timer.start()
         self._cursor_timer.start()
+        self._health_timer.start()
         clip = QApplication.clipboard()
         if clip is not None:
             clip.dataChanged.connect(self._on_local_clipboard_changed)
@@ -441,6 +839,7 @@ class ReceiverWindow(QWidget):
                 "测试模式：已跳过 uxplay 启动\n\n按 ESC 或 Q 退出",
                 "Test mode: uxplay launch skipped\n\nPress ESC or Q to quit",
             ))
+            self._refresh_health_ui()
             return
 
         # 后台执行耗时系统检查与 Bonjour 拉起，确保窗口首帧无卡顿反馈
@@ -474,45 +873,22 @@ class ReceiverWindow(QWidget):
         self._ensure_lan_share()
         self._update_lan_ui()
         self._launch_uxplay()
-        QTimer.singleShot(3500, self._schedule_mdns_check)
 
     def _schedule_mdns_check(self) -> None:
-        if self._shutting_down or self._connected or self._no_uxplay:
-            return
-        name = self._settings.device_name
-        worker = _FuncWorker(lambda: check_airplay_mdns(name, timeout=2.5))
-        self._bg_workers.add(worker)
-
-        def _on_done(ok) -> None:
-            self._bg_workers.discard(worker)
-            worker.wait(1000)
-            worker.deleteLater()
-            if self._shutting_down or self._connected:
-                return
-            if ok is False:
-                log(f"mdns check: AirPlay service '{name}' not visible via dns-sd")
-                self._mdns_warning = tr(
-                    "\n⚠ 未检测到 AirPlay 广播（可按 F5 或托盘「刷新 AirPlay 广播」）",
-                    "\n⚠ AirPlay mDNS advertisement not detected (press F5 or tray -> Refresh Bonjour)",
-                )
-                self._restore_idle_status()
-            elif ok is True and self._mdns_warning:
-                self._mdns_warning = ""
-                self._restore_idle_status()
-
-        worker.done.connect(_on_done)
-        worker.start()
+        self._run_health_check(force=True)
 
     def _refresh_bonjour_and_restart(self, reason: str = "tray bonjour refresh") -> None:
         """异步重启 Bonjour 服务并重启 uxplay 与 mDNS 广播。"""
         if self._shutting_down:
             return
+        self._idle_panel.show()
         self._icon_label.show()
         self._status.show()
         self._status.setText(tr(
             "正在刷新 Bonjour 广播与 AirPlay 服务…\n如弹出 UAC 请点「是」",
             "Refreshing Bonjour mDNS & AirPlay service…\nClick Yes if UAC prompts",
         ))
+        self._set_pill_state("starting")
         worker = _FuncWorker(lambda: restart_bonjour(log_fn=log, process_qt_events=False))
         self._bg_workers.add(worker)
 
@@ -526,7 +902,6 @@ class ReceiverWindow(QWidget):
             self._mdns_warning = ""
             self._link.restart_mdns_advertiser(self._settings.device_name)
             self.restart_uxplay(reason)
-            QTimer.singleShot(3500, self._schedule_mdns_check)
 
         worker.done.connect(_done)
         worker.start()
@@ -593,17 +968,18 @@ class ReceiverWindow(QWidget):
         args = list(self._settings.uxplay_args())
         if self._settings.legacy_ports or self._port_retry_offset > 0:
             args = [a for a in args if a != "-p"]
-            port_base = choose_uxplay_port_base(
+            plan = choose_uxplay_ports(
                 prefer_legacy=(self._settings.legacy_ports and self._port_retry_offset == 0),
-                start_base=17000 + self._port_retry_offset,
+                start_base=17100 + self._port_retry_offset,
             )
-            if port_base == 0:
-                args.append("-p")
-            elif port_base is not None and port_base > 0:
-                log(f"ports: legacy AirPlay port blocked (Hyper-V/WSL), using -p {port_base}")
-                args += ["-p", str(port_base)]
-            else:
-                log("ports: no free fixed port block found, falling back to OS dynamic ports")
+            self._port_plan = plan
+            args.extend(plan["args"])
+            if plan["relocated"]:
+                log(f"ports: relocated blocked standard ports {plan['relocated']} -> tcp={plan['tcp']} udp={plan['udp']}")
+        else:
+            self._port_plan = {
+                "args": [], "tcp": (), "udp": (), "control_port": 0, "relocated": [], "mode": "dynamic",
+            }
         return args
 
     @staticmethod
@@ -726,6 +1102,7 @@ class ReceiverWindow(QWidget):
                 ),
                 6.0,
             )
+        self._refresh_health_ui()
         self._update_overlay()
 
     def _on_link_ax_trusted_changed(self, trusted: bool) -> None:
@@ -740,10 +1117,13 @@ class ReceiverWindow(QWidget):
                 ),
                 6.0,
             )
+        self._refresh_health_ui()
         self._update_overlay()
 
     def _on_link_rtt_updated(self, rtt_ms: float) -> None:
         self._link_rtt_ms = rtt_ms
+        if not self._connected:
+            self._refresh_health_ui()
 
     def _on_local_clipboard_changed(self) -> None:
         if not (self._settings.link_enabled and self._settings.link_clipboard and self._link.is_connected):
@@ -911,6 +1291,9 @@ class ReceiverWindow(QWidget):
         proc.start()
         QTimer.singleShot(500, lambda p=proc: self._boost_priority(p))
         self._proc = proc
+        self._uxplay_ready = False
+        self._uxplay_launched_at = time.monotonic()
+        self._health = {}
         self._connected = False
         self._connected_at = None
         self._client_type = "other"
@@ -922,8 +1305,11 @@ class ReceiverWindow(QWidget):
         if self._chooser is not None:
             self._chooser.hide()
 
+        self._idle_panel.show()
         self._restore_idle_status()
         self._update_lan_ui()
+        self._refresh_health_ui()
+        QTimer.singleShot(45000, self._check_startup_timeout)
         if self._settings.standalone:
             QTimer.singleShot(1200, self.hide)
         else:
@@ -952,12 +1338,15 @@ class ReceiverWindow(QWidget):
         log(f"restart uxplay: {reason}")
         self._restarting = True
         try:
+            self._uxplay_ready = False
+            self._idle_panel.show()
             self._icon_label.show()
             self._status.show()
             self._status.setText(tr(
                 "正在应用设置…\n正在重启投屏服务…",
                 "Applying settings…\nRestarting AirPlay receiver…",
             ))
+            self._set_pill_state("starting")
             self._stop_uxplay()
             self._link.restart_mdns_advertiser(self._settings.device_name)
             self._launch_uxplay()
@@ -1002,9 +1391,9 @@ class ReceiverWindow(QWidget):
                 save_settings(new)
                 if lang_changed:
                     set_language(new.language)
-                    self._lan_btn.setText(tr("复制下载链接（F3）", "Copy Companion Link (F3)"))
                     self._chooser = None
                     self._rebuild_tray_menu()
+                self._apply_dashboard_labels()
                 if autostart_changed:
                     set_autostart(new.auto_start)
                     log(f"auto start set to {new.auto_start}")
@@ -1169,6 +1558,7 @@ class ReceiverWindow(QWidget):
             self._status.hide()
             self._lan_label.hide()
             self._lan_btn.hide()
+            self._idle_panel.hide()
             self._apply_video_layout()
         else:
             self._apply_video_layout()
@@ -1257,7 +1647,9 @@ class ReceiverWindow(QWidget):
         self._restore_idle_status()
         self._icon_label.show()
         self._status.show()
+        self._idle_panel.show()
         self._update_lan_ui()
+        self._refresh_health_ui()
         self._update_overlay()
 
     def _consume_plist_telemetry(self, data: str) -> str:
@@ -1329,6 +1721,12 @@ class ReceiverWindow(QWidget):
             self._settings.last_client_ip = evt["ip"]
             save_settings(self._settings)
             log(f"client address: {evt['ip']}")
+        if evt.get("ready"):
+            self._uxplay_ready = True
+            elapsed = max(0.0, time.monotonic() - self._uxplay_launched_at) if self._uxplay_launched_at else 0.0
+            log(f"uxplay: engine ready in {elapsed:.2f}s (control_port={self._port_plan.get('control_port')})")
+            self._refresh_health_ui()
+            QTimer.singleShot(1200, lambda: self._run_health_check(force=True))
         if evt["dnssd_failed"]:
             self._bonjour_ok = False
             log("bonjour: dnssd register failed")
@@ -1339,13 +1737,17 @@ class ReceiverWindow(QWidget):
                     "⚠ AirPlay mDNS registration failed (Bonjour Service stopped)\n"
                     "Ensure Bonjour Service is running, then press F5 to restart",
                 ))
+                self._idle_panel.show()
                 self._icon_label.show()
                 self._status.show()
+                self._refresh_health_ui()
         if evt.get("socket_failed"):
             log("uxplay: socket init failed (possible Hyper-V/WSL excluded port conflict)")
+            self._uxplay_ready = False
             self._connected = False
             self._connected_at = None
             self._set_mac_capture(False, "socket failed")
+            self._refresh_health_ui()
             if not self._shutting_down and not self._restarting and self._port_retry_count < 3:
                 self._port_retry_count += 1
                 self._port_retry_offset += 100
@@ -1373,6 +1775,9 @@ class ReceiverWindow(QWidget):
         log(f"uxplay error: {error}")
         if self._shutting_down or proc is not self._proc:
             return
+        self._uxplay_ready = False
+        self._idle_panel.show()
+        self._refresh_health_ui()
         if error == QProcess.ProcessError.FailedToStart:
             self._status.setText(tr(
                 "uxplay 启动失败\n请确认 uxplay.exe 及其依赖（如 Bonjour）已就绪\n\n"
@@ -1386,9 +1791,12 @@ class ReceiverWindow(QWidget):
         if self._shutting_down or self._restarting or proc is not self._proc:
             return
         self._proc = None
+        self._uxplay_ready = False
         self._child_hwnd = 0
+        self._idle_panel.show()
         self._icon_label.show()
         self._status.show()
+        self._refresh_health_ui()
         hint = tr(
             "\n可检查设置面板中的参数，或查看日志定位原因",
             "\nCheck Settings or inspect Airflow.log for details",
@@ -1498,22 +1906,20 @@ class ReceiverWindow(QWidget):
     def _restore_idle_status(self) -> None:
         if self._shutting_down:
             return
+        if not self._uxplay_ready and not self._no_uxplay:
+            self._status.setText(tr(
+                "正在初始化 AirPlay 引擎与端口，完成后请从 Mac / iPad 控制中心 → 屏幕镜像连接…",
+                "Initializing AirPlay engine & sockets; once ready, connect from Control Center -> Screen Mirroring…",
+            ))
+            return
         warn = "" if self._bonjour_ok else tr(
             "\n⚠ Apple Bonjour 未就绪", "\n⚠ Apple Bonjour is not ready"
         )
         if self._mdns_warning:
             warn += self._mdns_warning
-        token_hint = (
-            tr(f" · 配对码：{self._settings.link_token}", f" · Code: {self._settings.link_token}")
-            if self._settings.link_enabled else ""
-        )
         self._status.setText(tr(
-            f"等待 iPad 投屏连接…{warn}\n设备名：{self._settings.device_name}{token_hint}\n"
-            f"版本：{APP_VERSION}\n\n"
-            f"按 F1 设置 · {self._settings.link_toggle_key} 控 Mac · F5 重启投屏 · 按 ESC 或 Q 退出",
-            f"Ready for AirPlay Screen Mirroring…{warn}\nDevice: {self._settings.device_name}{token_hint}\n"
-            f"Version: {APP_VERSION}\n\n"
-            f"F1 Settings · {self._settings.link_toggle_key} Control Mac · F5 Restart · ESC / Q Quit",
+            f"等待 iPad 投屏连接…（可在 Mac / iPad 控制中心 → 屏幕镜像选择本机）{warn}",
+            f"Ready for AirPlay Screen Mirroring… (select this PC from Mac / iPad Control Center){warn}",
         ))
 
     def _copy_lan_link(self) -> None:
@@ -1676,6 +2082,7 @@ class ReceiverWindow(QWidget):
         self._settings_timer.stop()
         self._overlay_timer.stop()
         self._cursor_timer.stop()
+        self._health_timer.stop()
         if self._startup_worker is not None and self._startup_worker.isRunning():
             self._startup_worker.wait(1500)
         for w in list(self._bg_workers):

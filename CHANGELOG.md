@@ -2,10 +2,12 @@
 
 ## v3.1.0
 
-- **智能避让 Windows Hyper-V / WSL 保留端口（解决重启后偶发黑屏）**：新增 `choose_uxplay_port_base()` 启动前 TCP/UDP 独占绑定探测（识别 `excludedportrange` 占用的 TCP `7100`），被保留时自动分配空闲 `-p <base>` 端口段，并在运行时捕获 `socket_failed` 自动切换重连恢复
+- **端到端实时健康面板与真实就绪检测（告别“假就绪”与黑屏/失联盲猜）**：等待主界面升级为实时自检仪表盘，展示 `AirPlay 引擎`、`Bonjour 广播`、`网络与防火墙`、`Mac 伴侣` 4 项健康状态；只有等 `uxplay` 打印 `Initialized server socket(s)` 且持久化 `GST_REGISTRY`（修复重装后 32 秒冷启动无感知卡顿）后才进入“已就绪”，并定期/按需核验控制端口连通性、`_airplay._tcp` + `_raop._tcp` 注册与虚拟网卡组播路由冲突（如代理 TUN 抢占 `224.0.0.0/4`）
+- **Mac 伴侣反向 AirPlay 可见性回传**：`Airflow Companion` 通过 `NWBrowser` 扫描 macOS 真实可见的 `_airplay._tcp` 列表并回传 Windows 端，直接在主界面提示“Mac 已实时发现 ✓”或“Mac 暂未发现（组播/网段异常）”
+- **精细端口避让与去后缀广播**：`choose_uxplay_ports()` 仅替换被 Hyper-V / WSL 保留的单端口（如仅把 TCP `7100 → 17100`，继续保留标准 `7000/7001` 控制端口），并默认传入 `-nh` 取消 `@主机名` 后缀
 - **彻底清理 Deskflow 遗留代码与体积**：移除 `deskflow-portable.zip`、`kvm.py` 与旧版安装脚本，精简打包体积，全面由原生轻量 `Airflow Companion` 提供键鼠与剪贴板协同
 - **完整中英双语支持（Auto / 简体中文 / English）**：新增 `i18n.py` 与设置面板语言选项，统一覆盖 Windows 主界面、托盘菜单、状态角标、快捷弹窗、网络诊断、局域网下载页（`?lang=zh|en`）及 Mac 端 `Airflow Companion.swift`
-- **默认启用 `d3d11videosink` 渲染器 & 等待页应用图标**：降低首包渲染缓冲延迟（不影响已有用户配置），并在投屏等待主界面展示居中品牌图标
+- **默认启用 `d3d11videosink` 渲染器**：降低首包渲染缓冲延迟（不影响已有用户配置）
 - **文档与开源规范整理**：提供英文主 [README.md](README.md) 与 [README.zh-CN.md](README.zh-CN.md) 双语介绍页（含产品对比表与 v4.0 极速通道规划）
 
 ## v3.0.1

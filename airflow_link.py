@@ -27,6 +27,7 @@ class AirflowLinkServer(QObject):
     clipboard_received = pyqtSignal(str)
     rtt_updated = pyqtSignal(float)
     ax_trusted_changed = pyqtSignal(bool)
+    mac_airplay_names_changed = pyqtSignal(list)
 
     def __init__(self, parent=None, log_fn=None):
         super().__init__(parent)
@@ -45,6 +46,7 @@ class AirflowLinkServer(QObject):
         self._peer_label: str = ""
         self._connected: bool = False
         self._peer_ax_trusted: bool = True
+        self._peer_airplay_names: list[str] | None = None
         self._last_move_ts: float = 0.0
         self._delta_lock = threading.Lock()
         self._pending_dx: float = 0.0
@@ -71,6 +73,10 @@ class AirflowLinkServer(QObject):
     @property
     def peer_ax_trusted(self) -> bool:
         return self._peer_ax_trusted
+
+    @property
+    def peer_airplay_names(self) -> list[str] | None:
+        return self._peer_airplay_names
 
     def start(self, port: int = DEFAULT_LINK_PORT, token: str = "",
               device_name: str = "Airflow", advertise_mdns: bool = False) -> tuple[bool, str]:
@@ -189,6 +195,7 @@ class AirflowLinkServer(QObject):
         self._peer_label = label if state else ""
         if not state:
             self._set_ax_trusted(True)
+            self._peer_airplay_names = None
         if changed:
             self.connected_changed.emit(state, self._peer_label)
 
@@ -431,6 +438,14 @@ class AirflowLinkServer(QObject):
                         if isinstance(ax, bool):
                             self._log_fn(f"airflow link: status ax_trusted={ax}")
                             self._set_ax_trusted(ax)
+                    elif mtype == "airplay_scan":
+                        raw_names = msg.get("names")
+                        if isinstance(raw_names, list):
+                            names = sorted({str(x).strip() for x in raw_names if str(x).strip()})
+                            if names != self._peer_airplay_names:
+                                self._peer_airplay_names = names
+                                self._log_fn(f"airflow link: mac airplay_scan={names}")
+                                self.mac_airplay_names_changed.emit(list(names))
                     elif mtype == "clipboard":
                         text = msg.get("text")
                         if isinstance(text, str) and text:

@@ -281,7 +281,7 @@ def resolve_uxplay() -> Path | None:
 
 
 def gstreamer_env(uxplay_path: Path) -> dict[str, str]:
-    """Windows GStreamer 版 uxplay 需要指定插件/扫描器路径。"""
+    """Windows GStreamer 版 uxplay 需要指定插件/扫描器路径，并持久化插件缓存。"""
     d = uxplay_path.parent
     env: dict[str, str] = {}
     if (d / "bin").is_dir():
@@ -294,6 +294,12 @@ def gstreamer_env(uxplay_path: Path) -> dict[str, str]:
     schemas = d / "share" / "glib-2.0" / "schemas"
     if schemas.is_dir():
         env["GSETTINGS_SCHEMA_DIR"] = str(schemas)
+    try:
+        rt = runtime_dir()
+        rt.mkdir(parents=True, exist_ok=True)
+        env["GST_REGISTRY"] = str(rt / "gstreamer-registry.bin")
+    except OSError:
+        pass
     return env
 
 
@@ -390,6 +396,14 @@ def can_bind_port(port: int, proto: str = "tcp") -> bool:
             pass
 
 
+def _find_free_port(proto: str, start: int, used: set[int]) -> int | None:
+    """从 start 起查找未被 Hyper-V/WSL 或其他进程占用的可用端口。"""
+    for port in range(max(10000, int(start)), 49000):
+        if port not in used and can_bind_port(port, proto):
+            return port
+    return None
+
+
 def choose_uxplay_port_base(prefer_legacy: bool = True, start_base: int = 17000) -> int | None:
     """为 uxplay 选择无冲突的监听端口基准值。
 
@@ -411,34 +425,310 @@ def choose_uxplay_port_base(prefer_legacy: bool = True, start_base: int = 17000)
     return None
 
 
-def check_airplay_mdns(device_name: str, timeout: float = 2.5) -> bool:
-    """巡检 _airplay._tcp.local 是否在 Bonjour 广播中可见。"""
-    exe = find_dnssd_exe()
-    if not exe or not device_name:
+def choose_uxplay_ports(prefer_legacy: bool = True, start_base: int = 17100) -> dict:
+    """精细端口分配：仅迁移被 Hyper-V/WSL 或进程占用的端口，尽量保留标准 7000/7001。"""
+    std_tcp = (7000, 7001, 7100)
+    std_udp = (6000, 6001, 7011)
+    if prefer_legacy:
+        used_tcp: set[int] = set()
+        used_udp: set[int] = set()
+        tcp_out: list[int] = []
+        udp_out: list[int] = []
+        relocated: list[int] = []
+        failed = False
+
+        next_tcp = max(10000, int(start_base))
+        for p in std_tcp:
+            if p not in used_tcp and can_bind_port(p, "tcp"):
+                tcp_out.append(p)
+                used_tcp.add(p)
+            else:
+                alt = _find_free_port("tcp", next_tcp, used_tcp)
+                if alt is None:
+                    failed = True
+                    break
+                tcp_out.append(alt)
+                used_tcp.add(alt)
+                relocated.append(p)
+                next_tcp = alt + 1
+
+        if not failed:
+            next_udp = max(10000, int(start_base))
+            for p in std_udp:
+                if p not in used_udp and can_bind_port(p, "udp"):
+                    udp_out.append(p)
+                    used_udp.add(p)
+                else:
+                    alt = _find_free_port("udp", next_udp, used_udp)
+                    if alt is None:
+                        failed = True
+                        break
+                    udp_out.append(alt)
+                    used_udp.add(alt)
+                    relocated.append(p)
+                    next_udp = alt + 1
+
+        if not failed:
+            if not relocated:
+                return {
+                    "args": ["-p"],
+                    "tcp": std_tcp,
+                    "udp": std_udp,
+                    "control_port": 7001,
+                    "relocated": [],
+                    "mode": "legacy",
+                }
+            return {
+                "args": [
+                    "-p", "tcp", f"{tcp_out[0]},{tcp_out[1]},{tcp_out[2]}",
+                    "-p", "udp", f"{udp_out[0]},{udp_out[1]},{udp_out[2]}",
+                ],
+                "tcp": tuple(tcp_out),
+                "udp": tuple(udp_out),
+                "control_port": tcp_out[1],
+                "relocated": relocated,
+                "mode": "hybrid",
+            }
+
+    base = choose_uxplay_port_base(prefer_legacy=False, start_base=start_base)
+    if base is not None and base > 0:
+        blk = (base, base + 1, base + 2)
+        return {
+            "args": ["-p", str(base)],
+            "tcp": blk,
+            "udp": blk,
+            "control_port": base + 1,
+            "relocated": list(std_tcp),
+            "mode": "custom",
+        }
+    return {
+        "args": [],
+        "tcp": (),
+        "udp": (),
+        "control_port": 0,
+        "relocated": [],
+        "mode": "dynamic",
+    }
+
+
+def tcp_port_reachable(port: int, host: str = "127.0.0.1", timeout: float = 0.6) -> bool:
+    """探测本机 TCP 控制端口是否已真正开始监听并接受连接。"""
+    if not port or int(port) <= 0:
+        return False
+    sock: socket.socket | None = None
+    try:
+        sock = socket.create_connection((host, int(port)), timeout=timeout)
         return True
+    except OSError:
+        return False
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def _dnssd_browse_once(exe: str, service_type: str, timeout: float = 1.6) -> str:
     try:
         proc = subprocess.Popen(
-            [exe, "-B", "_airplay._tcp", "local."],
+            [exe, "-B", service_type, "local."],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except OSError:
-        return True
-    out = ""
+        return ""
     try:
         try:
             out, _ = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             proc.kill()
             out, _ = proc.communicate()
+        return out or ""
     except OSError:
         try:
             proc.kill()
         except OSError:
             pass
-    return device_name.lower() in (out or "").lower()
+        return ""
+
+
+def check_airplay_mdns(device_name: str, timeout: float = 2.5) -> bool:
+    """巡检 _airplay._tcp.local 是否在 Bonjour 广播中可见。"""
+    exe = find_dnssd_exe()
+    if not exe or not device_name:
+        return True
+    out = _dnssd_browse_once(exe, "_airplay._tcp", timeout=timeout)
+    return device_name.lower() in out.lower()
+
+
+def check_airplay_mdns_full(device_name: str, timeout: float = 1.6) -> dict:
+    """同时巡检 _airplay._tcp 与 _raop._tcp.local 的 Bonjour 注册可见性。"""
+    exe = find_dnssd_exe()
+    if not exe or not device_name:
+        return {"dnssd_available": False, "airplay_ok": True, "raop_ok": True, "ok": True}
+    procs: dict[str, subprocess.Popen] = {}
+    outs: dict[str, str] = {"_airplay._tcp": "", "_raop._tcp": ""}
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    for svc in ("_airplay._tcp", "_raop._tcp"):
+        try:
+            procs[svc] = subprocess.Popen(
+                [exe, "-B", svc, "local."],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                creationflags=flags,
+            )
+        except OSError:
+            pass
+    deadline = time.monotonic() + float(timeout)
+    for svc, proc in procs.items():
+        rem = max(0.15, deadline - time.monotonic())
+        try:
+            out, _ = proc.communicate(timeout=rem)
+            outs[svc] = out or ""
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                out, _ = proc.communicate(timeout=1.0)
+                outs[svc] = out or ""
+            except (OSError, subprocess.SubprocessError):
+                pass
+        except OSError:
+            pass
+    needle = device_name.lower()
+    airplay_ok = needle in outs["_airplay._tcp"].lower()
+    raop_ok = needle in outs["_raop._tcp"].lower()
+    return {
+        "dnssd_available": True,
+        "airplay_ok": airplay_ok,
+        "raop_ok": raop_ok,
+        "ok": airplay_ok and raop_ok,
+    }
+
+
+def _parse_multicast_routes(route_output: str, lan_ip: str = "") -> dict:
+    """解析 `route print 224.0.0.0` 输出，识别是否有虚拟网卡抢占 mDNS 组播路由。"""
+    lan_metric: int | None = None
+    hijacker_ip = ""
+    hijacker_metric: int | None = None
+    routes: list[dict] = []
+    for raw in (route_output or "").splitlines():
+        parts = raw.split()
+        if len(parts) < 5 or parts[0] != "224.0.0.0":
+            continue
+        iface_ip = parts[-2].strip()
+        try:
+            metric = int(parts[-1])
+        except ValueError:
+            continue
+        routes.append({"interface": iface_ip, "metric": metric})
+        if lan_ip and iface_ip == lan_ip:
+            if lan_metric is None or metric < lan_metric:
+                lan_metric = metric
+        elif iface_ip not in ("", "127.0.0.1", "0.0.0.0"):
+            if hijacker_metric is None or metric < hijacker_metric:
+                hijacker_metric = metric
+                hijacker_ip = iface_ip
+    conflict = bool(
+        lan_metric is not None
+        and hijacker_metric is not None
+        and hijacker_metric < lan_metric
+    )
+    return {
+        "conflict": conflict,
+        "lan_ip": lan_ip,
+        "lan_metric": lan_metric,
+        "hijacker_ip": hijacker_ip if conflict else "",
+        "hijacker_metric": hijacker_metric if conflict else None,
+        "routes": routes,
+    }
+
+
+def check_multicast_conflict(lan_ip: str = "") -> dict:
+    """检查当前系统 mDNS 组播路由（224.0.0.0/4）是否被低跃点虚拟网卡抢占。"""
+    if not lan_ip:
+        try:
+            from netutil import local_ip
+            lan_ip = local_ip()
+        except Exception:  # noqa: BLE001
+            lan_ip = ""
+    try:
+        res = subprocess.run(
+            ["route", "print", "224.0.0.0"],
+            capture_output=True, text=True, timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        out = res.stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    return _parse_multicast_routes(out, lan_ip=lan_ip)
+
+
+def run_health_check(
+    device_name: str,
+    control_port: int,
+    uxplay_exe: Path | None,
+    uxplay_running: bool,
+    uxplay_ready: bool,
+    lan_ip: str = "",
+) -> dict:
+    """端到端自检：AirPlay 引擎端口监听、Bonjour 服务/广播、防火墙规则、物理网卡与组播冲突。"""
+    if not lan_ip:
+        try:
+            from netutil import local_ip
+            lan_ip = local_ip()
+        except Exception:  # noqa: BLE001
+            lan_ip = ""
+
+    port_ok = False
+    if not uxplay_running:
+        engine = "error"
+    elif not uxplay_ready:
+        engine = "starting"
+    else:
+        port_ok = True if control_port <= 0 else tcp_port_reachable(control_port)
+        engine = "ok" if port_ok else "warn"
+
+    b_state = _bonjour_state()
+    if b_state == "RUNNING" and uxplay_ready:
+        mdns = check_airplay_mdns_full(device_name, timeout=1.6)
+    elif b_state != "RUNNING":
+        mdns = {"dnssd_available": False, "airplay_ok": False, "raop_ok": False, "ok": False}
+    else:
+        mdns = {"dnssd_available": False, "airplay_ok": True, "raop_ok": True, "ok": True}
+
+    firewall_ok = _firewall_rule_ok(uxplay_exe, FIREWALL_RULE) if uxplay_exe is not None else False
+    multicast = (
+        check_multicast_conflict(lan_ip)
+        if lan_ip
+        else {"conflict": False, "lan_ip": "", "lan_metric": None, "hijacker_ip": "", "hijacker_metric": None}
+    )
+
+    if engine == "error" or b_state != "RUNNING" or not lan_ip:
+        overall = "error"
+    elif engine == "starting":
+        overall = "starting"
+    elif (not mdns["ok"]) or multicast["conflict"] or (not firewall_ok) or engine == "warn":
+        overall = "warn"
+    else:
+        overall = "ok"
+
+    return {
+        "overall": overall,
+        "engine": engine,
+        "uxplay_running": uxplay_running,
+        "uxplay_ready": uxplay_ready,
+        "control_port": control_port,
+        "port_ok": port_ok,
+        "bonjour_state": b_state,
+        "mdns": mdns,
+        "firewall_ok": firewall_ok,
+        "lan_ip": lan_ip,
+        "multicast": multicast,
+    }
 
 
 def _parse_fps_plist(xml_text: str) -> dict | None:
@@ -470,6 +760,8 @@ def _classify_uxplay_event(data: str) -> dict:
         "mac": "",
         "ip": "",
         "model": "",
+        "ready": False,
+        "ports_line": "",
         "connected": False,
         "disconnected": False,
         "dnssd_failed": False,
@@ -485,6 +777,11 @@ def _classify_uxplay_event(data: str) -> dict:
     mo_ip = re.search(r"Remote:\s*([0-9a-fA-F:.]+)", data)
     if mo_ip:
         evt["ip"] = mo_ip.group(1)
+    mo_ports = re.search(r"using network ports[^\r\n]*", data)
+    if mo_ports:
+        evt["ports_line"] = mo_ports.group(0).strip()
+    if "Initialized server socket" in data:
+        evt["ready"] = True
     if "connection request from" in data:
         evt["connected"] = True
         mo = re.search(r"connection request from .*?\(([^)]+)\)", data)
@@ -525,6 +822,7 @@ def _classify_uxplay_event(data: str) -> dict:
         and not evt["mac"]
         and not evt["ip"]
         and not evt["model"]
+        and not evt["ready"]
         and not evt["connected"]
         and not evt["disconnected"]
         and not evt["dnssd_failed"]

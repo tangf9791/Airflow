@@ -262,7 +262,7 @@ class Settings:
 
     def uxplay_args(self) -> list[str]:
         """把设置翻译成 uxplay 命令行参数。"""
-        args = ["-n", self.device_name]
+        args = ["-n", self.device_name, "-nh"]
         if self.standalone:
             args.append("-fs")
         if self.video_quality == "high":

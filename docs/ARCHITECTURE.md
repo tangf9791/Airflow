@@ -20,17 +20,17 @@ Airflow bridges **system-native AirPlay screen mirroring** with a **lightweight 
 
 | File | Responsibility |
 | --- | --- |
-| `main.py` | Qt GUI host (`ReceiverWindow`), async startup orchestration (`_StartupWorker`), UX state machine, sleep/wake recovery, port auto-recovery, overlay & tray |
+| `main.py` | Qt GUI host (`ReceiverWindow`), async startup orchestration (`_StartupWorker`), self-diagnosing live health dashboard, sleep/wake recovery, port auto-recovery, overlay & tray |
 | `i18n.py` | Lightweight bilingual localization (`auto` / `zh` / `en`) across Qt UI, tray, overlay, and status messages |
 | `win32_hooks.py` | Win32 ctypes bindings, `is_window_owned_by_us`, `embed_sdl_window`, `_SystemCursorHider`, `GlobalHotkeyHook`, `GlobalMouseHook` |
-| `runtime_ops.py` | `--onedir` fast `uxplay` resolution, Hyper-V/WSL excluded port probing (`choose_uxplay_port_base`), Windows Firewall & Bonjour lifecycle guards, `check_airplay_mdns`, `-FPSdata` XML plist parser |
+| `runtime_ops.py` | `--onedir` fast `uxplay` resolution, persistent `GST_REGISTRY`, surgical per-port Hyper-V/WSL avoidance (`choose_uxplay_ports`), live `run_health_check()` (`dns-sd` + TCP probe + multicast route check), Windows Firewall & Bonjour guards |
 | `config.py` | `Settings` dataclass, `%APPDATA%\Airflow\config.json` persistence, bilingual option tables, validation & autostart registry management |
 | `settings_dialog.py` | Bilingual tabbed dark Qt settings UI + background thread helper `_BgTask` for network diagnostics/tuning |
-| `airflow_link.py` | Multi-threaded `TCP_NODELAY` server, 250Hz relative delta coalescing, pairing auth, and Bonjour `_airflow-link._tcp` advertiser |
+| `airflow_link.py` | Multi-threaded `TCP_NODELAY` server, 250Hz relative delta coalescing, pairing auth, Mac AirPlay visibility telemetry (`airplay_scan`), and Bonjour `_airflow-link._tcp` advertiser |
 | `link_protocol.py` | JSON-line framing + Windows `vkCode` to macOS `CGKeyCode` presets (`mac_physical`, `win_habit`, `passthrough`) |
 | `lanshare.py` | Bilingual read-only LAN HTTP server serving `.dmg` one-click download, 6-digit pairing token card, and terminal fallback |
 | `netutil.py` / `netopt.py` / `netdiag.py` | Physical LAN interface selector (filtering FlClash/Tailscale/WSL/Hyper-V), P50/P95/P99 latency probe, NIC/AFD UDP tuning, diagnostics |
-| `mac/AirflowCompanion.swift` | Zero-dependency Swift/AppKit/Network/Quartz menu-bar app: `NWBrowser` discovery, GUI pairing dialog, LaunchAgent toggle, zero-suppression `CGEvent` injection |
+| `mac/AirflowCompanion.swift` | Zero-dependency Swift/AppKit/Network/Quartz menu-bar app: `NWBrowser` discovery + `_airplay._tcp` visibility scan, GUI pairing dialog, LaunchAgent toggle, zero-suppression `CGEvent` injection |
 | `installer/Airflow.iss` | Inno Setup 6 Windows installer packaging PyInstaller `--onedir` output |
 
 ## CI/CD Release Pipeline

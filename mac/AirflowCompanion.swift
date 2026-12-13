@@ -36,6 +36,7 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var config = CompanionConfig(host: "127.0.0.1", backupHost: nil, port: 24810, token: "")
     private var connection: NWConnection?
     private var browser: NWBrowser?
+    private var airplayBrowser: NWBrowser?
     private let netQueue = DispatchQueue(label: "com.airflow.companion.net")
     private var recvBuffer = Data()
     private var useBackupHost = false
@@ -45,6 +46,7 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var lastErrorText: String = ""
     private var activeTargetHost: String = ""
     private var discoveredPCs: [DiscoveredPC] = []
+    private var discoveredAirPlayNames: [String] = []
     private var hasPromptedPairing = false
     private var pairingDialogOpen = false
     private let logPath = "/tmp/airflow-companion.log"
@@ -98,6 +100,7 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         startClipboardWatcher()
         startAccessibilityWatcher()
         startBonjourBrowser()
+        startAirPlayBrowser()
 
         if !config.token.isEmpty && config.host != "127.0.0.1" {
             netQueue.async { [weak self] in
@@ -132,6 +135,7 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         pasteboardTimer?.invalidate()
         axPollTimer?.invalidate()
         releaseAllInputs()
+        airplayBrowser?.cancel()
         browser?.cancel()
         connection?.cancel()
     }
@@ -302,6 +306,43 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             }
         }
         b.start(queue: netQueue)
+    }
+
+    private func startAirPlayBrowser() {
+        let params = NWParameters.tcp
+        let descriptor = NWBrowser.Descriptor.bonjour(type: "_airplay._tcp", domain: "local.")
+        let b = NWBrowser(for: descriptor, using: params)
+        airplayBrowser = b
+        b.browseResultsChangedHandler = { [weak self] results, _ in
+            guard let self = self else { return }
+            var names = Set<String>()
+            for res in results {
+                if case .service(let name, _, _, _) = res.endpoint {
+                    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        names.insert(trimmed)
+                    }
+                }
+            }
+            let sorted = names.sorted()
+            if sorted != self.discoveredAirPlayNames {
+                self.discoveredAirPlayNames = sorted
+                self.writeLog("airplay browser discovered: \(sorted)")
+                if self.isConnected {
+                    self.sendAirPlayScan()
+                }
+            }
+        }
+        b.stateUpdateHandler = { [weak self] state in
+            if case .failed(let err) = state {
+                self?.writeLog("airplay browser failed: \(err)")
+            }
+        }
+        b.start(queue: netQueue)
+    }
+
+    private func sendAirPlayScan() {
+        sendJSON(["type": "airplay_scan", "names": discoveredAirPlayNames])
     }
 
     private func rebuildDiscoveredMenu() {
@@ -736,6 +777,7 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             writeLog("handshake welcome ok")
             lastErrorText = ""
             updateStatusUI()
+            sendAirPlayScan()
             if !AXIsProcessTrusted() {
                 DispatchQueue.main.async { self.promptReauthorizeAccessibilityIfNeeded() }
             }

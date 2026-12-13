@@ -1026,5 +1026,115 @@ def test_swift_v310_bilingual_and_guards():
     assert "CGWarpMouseCursorPosition" not in swift
 
 
+def test_choose_uxplay_ports_surgical_relocation(monkeypatch):
+    monkeypatch.setattr(runtime_ops, "can_bind_port", lambda _p, _proto="tcp": True)
+    legacy = runtime_ops.choose_uxplay_ports(prefer_legacy=True)
+    assert legacy["mode"] == "legacy"
+    assert legacy["args"] == ["-p"]
+    assert legacy["control_port"] == 7001
+    assert legacy["relocated"] == []
+
+    def _only_7100_blocked(port: int, proto: str = "tcp") -> bool:
+        return not (proto == "tcp" and int(port) == 7100)
+
+    monkeypatch.setattr(runtime_ops, "can_bind_port", _only_7100_blocked)
+    hybrid = runtime_ops.choose_uxplay_ports(prefer_legacy=True, start_base=17100)
+    assert hybrid["mode"] == "hybrid"
+    assert hybrid["tcp"] == (7000, 7001, 17100)
+    assert hybrid["udp"] == (6000, 6001, 7011)
+    assert hybrid["control_port"] == 7001
+    assert hybrid["relocated"] == [7100]
+    assert hybrid["args"] == ["-p", "tcp", "7000,7001,17100", "-p", "udp", "6000,6001,7011"]
+
+
+def test_parse_multicast_routes_detects_vpn_hijack():
+    sample = """
+IPv4 Route Table
+===========================================================================
+Active Routes:
+Network Destination        Netmask          Gateway       Interface  Metric
+        224.0.0.0        240.0.0.0         On-link         127.0.0.1    331
+        224.0.0.0        240.0.0.0         On-link     192.168.10.40    281
+        224.0.0.0        240.0.0.0         On-link      172.26.144.1   5256
+        224.0.0.0        240.0.0.0         On-link        198.18.0.1    256
+===========================================================================
+"""
+    res = runtime_ops._parse_multicast_routes(sample, lan_ip="192.168.10.40")
+    assert res["conflict"] is True
+    assert res["lan_metric"] == 281
+    assert res["hijacker_ip"] == "198.18.0.1"
+    assert res["hijacker_metric"] == 256
+
+    ok_sample = """
+        224.0.0.0        240.0.0.0         On-link     192.168.10.40     50
+        224.0.0.0        240.0.0.0         On-link        198.18.0.1    256
+"""
+    ok_res = runtime_ops._parse_multicast_routes(ok_sample, lan_ip="192.168.10.40")
+    assert ok_res["conflict"] is False
+
+
+def test_tcp_port_reachable_and_uxplay_ready_event():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    try:
+        assert runtime_ops.tcp_port_reachable(port) is True
+    finally:
+        srv.close()
+    assert runtime_ops.tcp_port_reachable(port, timeout=0.15) is False
+
+    evt = airflow_main._classify_uxplay_event("Initialized server socket(s)")
+    assert evt["ready"] is True
+    assert evt["is_fps_only"] is False
+
+
+def test_airflow_link_airplay_scan_signal():
+    app = _qapp()
+    srv = airflow_link.AirflowLinkServer()
+    scans: list[list[str]] = []
+    srv.mac_airplay_names_changed.connect(lambda names: scans.append(names))
+    ok, _ = srv.start(port=0, token="123456")
+    assert ok
+
+    cli = socket.create_connection(("127.0.0.1", srv.port), timeout=3.0)
+    try:
+        cli.settimeout(3.0)
+        cli.sendall(link_protocol.encode_msg({
+            "type": "hello", "version": 1, "token": "123456", "deviceName": "TestMac",
+        }))
+        assert link_protocol.decode_msg(cli.makefile("rb").readline())["type"] == "welcome"
+        cli.sendall(link_protocol.encode_msg({
+            "type": "airplay_scan", "names": ["MT’s MacBook Air", "iPad-Screen"],
+        }))
+        deadline = time.monotonic() + 2.0
+        while not scans and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.02)
+        assert scans == [["MT’s MacBook Air", "iPad-Screen"]]
+        assert srv.peer_airplay_names == ["MT’s MacBook Air", "iPad-Screen"]
+    finally:
+        cli.close()
+        srv.stop()
+
+
+def test_swift_v310_airplay_browser_and_guards():
+    swift = runtime_ops.mac_asset_text("AirflowCompanion.swift")
+    assert swift is not None
+    assert "airplayBrowser" in swift
+    assert "airplay_scan" in swift
+    assert "_airplay._tcp" in swift
+    assert "CGWarpMouseCursorPosition" not in swift
+    assert "localEventsSuppressionInterval = 0.0" in swift
+    assert "releaseAllInputs" in swift
+
+
+def test_uxplay_args_includes_nh():
+    args = config.Settings(device_name="Airflow-PC").uxplay_args()
+    assert "-nh" in args
+    assert args[args.index("-n") + 1] == "Airflow-PC"
+
+
+
 
 
