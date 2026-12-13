@@ -39,4 +39,4 @@ Name: "{group}\Airflow"; Filename: "{app}\Airflow.exe"
 Name: "{autodesktop}\Airflow"; Filename: "{app}\Airflow.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\Airflow.exe"; Description: "立即启动 Airflow"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Airflow.exe"; Description: "Launch Airflow"; Flags: nowait postinstall skipifsilent
