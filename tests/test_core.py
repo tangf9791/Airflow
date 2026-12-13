@@ -766,7 +766,7 @@ def test_mac_companion_v300_autodiscovery_and_guards():
     sh = kvm.mac_asset_text("setup-companion.sh")
     assert sh is not None
     assert "NSBonjourServices" in sh
-    assert "3.0.0" in sh
+    assert "3.0.1" in sh
 
 
 def test_runtime_ops_onedir_and_mdns_helpers(tmp_path, monkeypatch):
@@ -784,8 +784,154 @@ def test_runtime_ops_onedir_and_mdns_helpers(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "executable", str(app_dir / "Airflow.exe"), raising=False)
     monkeypatch.setattr(sys, "_MEIPASS", str(internal), raising=False)
-    assert runtime_ops.ensure_uxplay_runtime("3.0.0") == ux_exe
+    assert runtime_ops.ensure_uxplay_runtime("3.0.1") == ux_exe
     assert runtime_ops.resolve_uxplay() == ux_exe
+
+
+def test_hook_does_not_swallow_unmatched_keyup_or_buttonup(monkeypatch):
+    import ctypes
+    import win32_hooks
+
+    next_calls: list[tuple[int, int]] = []
+
+    class _FakeUser32:
+        def GetForegroundWindow(self):
+            return 100
+
+        def GetAncestor(self, hwnd, _ga):
+            return 100 if hwnd == 100 else 0
+
+        def GetWindowThreadProcessId(self, hwnd, pid_ptr):
+            return 1
+
+        def GetAsyncKeyState(self, vk):
+            return 0
+
+        def CallNextHookEx(self, handle, n_code, w_param, l_param):
+            next_calls.append((int(n_code), int(w_param)))
+            return 0
+
+    monkeypatch.setattr(win32_hooks, "user32", _FakeUser32())
+
+    forwarded: list[tuple[int, bool]] = []
+    hk = win32_hooks.GlobalHotkeyHook(
+        100,
+        capture_active_fn=lambda: True,
+        key_forward_callback=lambda vk, down, _mods: forwarded.append((vk, down)),
+    )
+    kstruct = win32_hooks._KBDLLHOOKSTRUCT(vkCode=0xA4)  # Alt keyup without prior keydown
+    res_up = hk._callback(0, win32_hooks.WM_KEYUP, ctypes.addressof(kstruct))
+    assert res_up == 0
+    assert len(next_calls) == 1
+    assert forwarded == []
+
+    # Matching down then up MUST forward & swallow
+    res_down = hk._callback(0, win32_hooks.WM_KEYDOWN, ctypes.addressof(kstruct))
+    assert res_down == 1
+    res_up2 = hk._callback(0, win32_hooks.WM_KEYUP, ctypes.addressof(kstruct))
+    assert res_up2 == 1
+    assert forwarded == [(0xA4, True), (0xA4, False)]
+
+    btn_events: list[tuple[str, bool]] = []
+
+    class _FakeLink:
+        def send_mouse_button_rel(self, btn, down):
+            btn_events.append((btn, down))
+
+    mh = win32_hooks.GlobalMouseHook(
+        100,
+        dialog_check=lambda: False,
+        capture_active_fn=lambda: True,
+        uxplay_pid_fn=lambda: 0,
+        video_rect_fn=lambda: (0, 0, 1920, 1080),
+        link_server=_FakeLink(),
+        anchor_fn=lambda: (500, 500),
+        click_capture_fn=lambda: False,
+        enter_capture_callback=lambda: None,
+    )
+    mstruct = win32_hooks._MSLLHOOKSTRUCT()
+    # Unmatched left button up MUST pass through
+    next_calls.clear()
+    assert mh._callback(0, win32_hooks.WM_LBUTTONUP, ctypes.addressof(mstruct)) == 0
+    assert len(next_calls) == 1
+    assert btn_events == []
+
+    # Matched press then release_all_buttons()
+    assert mh._callback(0, win32_hooks.WM_RBUTTONDOWN, ctypes.addressof(mstruct)) == 1
+    assert btn_events == [("right", True)]
+    mh.release_all_buttons()
+    assert btn_events == [("right", True), ("right", False)]
+    assert mh._held_buttons == set()
+
+
+def test_ax_trusted_handshake_and_capture_gate(monkeypatch):
+    app = _qapp()
+    monkeypatch.setattr(airflow_main, "log", lambda _m: None)
+    monkeypatch.setattr(airflow_main, "save_settings", lambda _s: None)
+
+    srv = airflow_link.AirflowLinkServer()
+    ok, _ = srv.start(port=0, token="654321")
+    assert ok
+
+    cli = socket.create_connection(("127.0.0.1", srv.port), timeout=3.0)
+    try:
+        cli.settimeout(3.0)
+        cli.sendall(link_protocol.encode_msg({
+            "type": "hello",
+            "version": 1,
+            "token": "654321",
+            "deviceName": "TestMac",
+            "axTrusted": False,
+        }))
+        f = cli.makefile("rb")
+        assert link_protocol.decode_msg(f.readline())["type"] == "welcome"
+        deadline = time.monotonic() + 2.0
+        while not srv.is_connected and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.02)
+        assert srv.is_connected is True
+        assert srv.peer_ax_trusted is False
+
+        # Gate inside ReceiverWindow refuses capture when axTrusted is False
+        s = config.Settings(connect_sound=False, tray_enabled=False, status_overlay=False, link_enabled=False)
+        win = airflow_main.ReceiverWindow(s, no_uxplay=True)
+        try:
+            win._link = srv
+            win._connected = True
+            win._toggle_mac_capture()
+            assert win._mac_input_active is False
+            assert "辅助功能" in win._toast_text
+        finally:
+            win._shutting_down = True
+            win._overlay.close()
+            win.close()
+
+        # Live status update unlocks axTrusted
+        cli.sendall(link_protocol.encode_msg({"type": "status", "axTrusted": True}))
+        deadline = time.monotonic() + 2.0
+        while not srv.peer_ax_trusted and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.02)
+        assert srv.peer_ax_trusted is True
+
+        # Synchronous release_all must transmit immediately before stop()
+        srv.send_release_all(sync=True)
+        msg = link_protocol.decode_msg(f.readline())
+        assert msg == {"type": "release_all"}
+    finally:
+        cli.close()
+        srv.stop()
+
+
+def test_swift_v301_release_all_and_ax_status():
+    swift = kvm.mac_asset_text("AirflowCompanion.swift")
+    assert swift is not None
+    assert "release_all" in swift
+    assert "releaseAllInputs" in swift
+    assert "axTrusted" in swift
+    assert "pressedKeycodes" in swift
+    assert "CGWarpMouseCursorPosition" not in swift
+    assert "localEventsSuppressionInterval = 0.0" in swift
 
 
 

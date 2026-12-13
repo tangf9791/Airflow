@@ -1,5 +1,12 @@
 # 更新日志
 
+## v3.0.1
+
+- **修复接管/退出后 Windows 与 Mac 键鼠卡键**：Windows 低层键鼠钩子不再吞掉接管前已按下的 unmatched `KeyUp` / `ButtonUp`；退出接管或关闭窗口时，立即释放本机全部键位/鼠标键、无条件恢复系统光标，并同步发送 `release_all` 让 Mac Companion 清除修饰键与鼠标按下状态；Mac 端在任意断线或退出场景下同样自动调用 `releaseAllInputs()`
+- **修复 Mac 端更新 `.app` 后辅助功能失效导致 F4 光标消失却无反应**：Airflow Companion 在 `hello` 握手与每秒轮询中主动上报真实 `AXIsProcessTrusted()` 状态；若未生效，Mac 端直接弹窗引导「先 `-` 移除再 `+` 重加」，Windows 端则在接管入口硬拦截（不隐藏光标、不锁定鼠标）并提示具体修复步骤
+- **点击屏幕后 0.8s 冷却期 + Mac 菜单新增「取消配对并重置配置」**：防止按 `F4` 切回本机时手抖点回立即被重锁；随时可一键清除旧配对状态重新配对
+- **GitHub Release 工作流补全**：修复首次发版时同批提交触发跳过的问题，重新打标发布 `Airflow-Companion-universal.dmg`、`Airflow-v3.0.1-win64-setup.exe` 与 `Airflow-v3.0.1-win64-portable.zip`
+
 ## v3.0.0
 
 - **极速启动架构（`--onedir` + 异步初始化 + Inno Setup 安装器）**：告别 270MB 单文件每次运行解压 `%TEMP%\_MEI*` 导致的 5~10 秒卡顿，改为标准目录打包与安装器，界面首帧即时展示并由后台线程完成 Bonjour/防火墙/网卡初始化

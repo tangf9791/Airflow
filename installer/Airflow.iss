@@ -1,6 +1,6 @@
 ; Inno Setup 6 安装包脚本（Airflow Windows 客户端）
 #ifndef MyAppVersion
-  #define MyAppVersion "3.0.0"
+  #define MyAppVersion "3.0.1"
 #endif
 
 [Setup]

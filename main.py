@@ -83,7 +83,7 @@ from win32_hooks import (
 )
 from win32_hooks import set_prevent_sleep as _win32_set_prevent_sleep
 
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.0.1"
 LOG_FILE = Path(tempfile.gettempdir()) / "Airflow.log"
 _MAX_LOG_BYTES = 2 * 1024 * 1024
 
@@ -313,6 +313,7 @@ class ReceiverWindow(QWidget):
         self._release_capture_requested = False
         self._mac_input_active = False
         self._capture_entered_at = 0.0
+        self._capture_exited_at = 0.0
         self._capture_anchor = (0, 0)
         self._link_rtt_ms: float | None = None
         self._last_remote_clip = ""
@@ -325,6 +326,7 @@ class ReceiverWindow(QWidget):
         self._link.connected_changed.connect(self._on_link_connected_changed)
         self._link.clipboard_received.connect(self._on_remote_clipboard_received)
         self._link.rtt_updated.connect(self._on_link_rtt_updated)
+        self._link.ax_trusted_changed.connect(self._on_link_ax_trusted_changed)
         self._bonjour_ok = True
         self._mdns_warning = ""
         self._startup_worker: _StartupWorker | None = None
@@ -650,6 +652,8 @@ class ReceiverWindow(QWidget):
         if not self._settings.link_enabled:
             return "Mac 伴侣服务已关闭"
         if self._link.is_connected:
+            if not self._link.peer_ax_trusted:
+                return f"已连接 {self._link.peer_label}（⚠ Mac 端辅助功能未生效，请先移除再重新勾选）"
             rtt = f" · {self._link_rtt_ms:.1f}ms" if self._link_rtt_ms is not None else ""
             return f"已连接 {self._link.peer_label}{rtt}（按 {key} 接管/释放键鼠）"
         return f"伴侣端口：{self._settings.link_port} · 配对口令 {self._settings.link_token} · 等待 Mac 伴侣连接"
@@ -659,6 +663,22 @@ class ReceiverWindow(QWidget):
         if not connected:
             self._link_rtt_ms = None
             self._set_mac_capture(False, "link disconnected")
+        elif not self._link.peer_ax_trusted:
+            self._show_overlay_toast(
+                "⚠ Mac 端辅助功能权限未生效 · 请在 Mac 辅助功能中先「-」移除再重新添加",
+                6.0,
+            )
+        self._update_overlay()
+
+    def _on_link_ax_trusted_changed(self, trusted: bool) -> None:
+        log(f"airflow link: mac ax_trusted={trusted}")
+        if not trusted and self._mac_input_active:
+            self._set_mac_capture(False, "mac accessibility revoked")
+        if not trusted and self._link.is_connected:
+            self._show_overlay_toast(
+                "⚠ Mac 端辅助功能权限未生效 · 请在 Mac 辅助功能中先「-」移除 Airflow Companion 再重新添加",
+                6.0,
+            )
         self._update_overlay()
 
     def _on_link_rtt_updated(self, rtt_ms: float) -> None:
@@ -692,6 +712,13 @@ class ReceiverWindow(QWidget):
     def _set_mac_capture(self, active: bool, reason: str = "") -> None:
         if active and not self._link.is_connected:
             active = False
+        if active and not self._link.peer_ax_trusted:
+            log("mac capture blocked: mac accessibility not trusted")
+            self._show_overlay_toast(
+                "⚠ Mac 端辅助功能权限未生效 · 请在 Mac 辅助功能中先「-」移除再重新添加 Airflow Companion",
+                6.0,
+            )
+            return
         if active and self._settings.link_require_stream and not self._connected:
             log("mac capture blocked: stream not connected")
             self._show_overlay_toast(
@@ -716,8 +743,12 @@ class ReceiverWindow(QWidget):
             user32.SetCursorPos(pt.x, pt.y)
             _CURSOR_HIDER.hide()
         else:
+            self._capture_exited_at = time.monotonic()
             if self._hook is not None:
                 self._hook.release_all_held()
+            if self._mouse_hook is not None:
+                self._mouse_hook.release_all_buttons()
+            self._link.send_release_all(sync=(reason == "shutdown"))
             _CURSOR_HIDER.restore()
 
         if reason in ("F4", "click", "toggle"):
@@ -733,7 +764,8 @@ class ReceiverWindow(QWidget):
 
     def _toggle_mac_capture(self) -> None:
         log(f"toggle capture ({self._settings.link_toggle_key}): "
-            f"connected={self._link.is_connected} stream={self._connected} active={self._mac_input_active}")
+            f"connected={self._link.is_connected} ax={self._link.peer_ax_trusted} "
+            f"stream={self._connected} active={self._mac_input_active}")
         if not self._link.is_connected:
             self._show_overlay_toast(
                 "Mac 伴侣未连接 · 请检查 Mac 顶部 Airflow 图标及「本地网络」权限",
@@ -744,6 +776,13 @@ class ReceiverWindow(QWidget):
                     f"Mac 伴侣尚未连接\n"
                     f"配对口令：{self._settings.link_token}（在 设置 → Mac 控制 打开伴侣配对或下载 .dmg）")
                 QTimer.singleShot(4000, self._restore_idle_status)
+            return
+        if not self._mac_input_active and not self._link.peer_ax_trusted:
+            log("mac capture blocked: mac accessibility not trusted")
+            self._show_overlay_toast(
+                "⚠ Mac 端辅助功能权限未生效 · 请在 Mac 辅助功能中先「-」移除再重新添加 Airflow Companion",
+                6.0,
+            )
             return
         if not self._mac_input_active and self._settings.link_require_stream and not self._connected:
             log("mac capture blocked: stream not connected")
@@ -1496,10 +1535,12 @@ class ReceiverWindow(QWidget):
             if w.isRunning():
                 w.wait(1000)
         self._bg_workers.clear()
+        self._set_mac_capture(False, "shutdown")
+        self._link.send_release_all(sync=True)
         if self._cursor_hidden:
             user32.SetCursor(_ARROW_CURSOR)
             self._cursor_hidden = False
-        _CURSOR_HIDER.restore()
+        _CURSOR_HIDER.force_restore()
         self._overlay.hide()
         if self._chooser is not None:
             self._chooser.hide()
@@ -1549,6 +1590,7 @@ def main() -> int:
             log("another Airflow instance is running, exit")
             return 0
 
+    _CURSOR_HIDER.force_restore()
     set_prevent_sleep(settings.prevent_sleep)
     log(f"mode: standalone={settings.standalone} no_uxplay={no_uxplay} "
         f"smoke={smoke_seconds} display={settings.display_mode} "
@@ -1588,7 +1630,9 @@ def main() -> int:
         click_capture_fn=lambda: (
             window._settings.link_capture_trigger == "click_and_hotkey"
             and window._link.is_connected
+            and window._link.peer_ax_trusted
             and window._connected
+            and (time.monotonic() - window._capture_exited_at >= 0.8)
         ),
         enter_capture_callback=lambda: setattr(window, "_enter_capture_requested", True),
         mouse_speed_fn=lambda: window._settings.link_mouse_speed,

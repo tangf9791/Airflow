@@ -57,6 +57,10 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var clickCount: Int64 = 1
 
     private var pasteboardTimer: Timer?
+    private var axPollTimer: Timer?
+    private var lastReportedAxTrusted: Bool = AXIsProcessTrusted()
+    private var hasAlertedAxInvalid = false
+    private var pressedKeycodes: Set<CGKeyCode> = []
     private var lastChangeCount: Int = NSPasteboard.general.changeCount
     private var lastRemoteClipboard: String = ""
 
@@ -83,11 +87,13 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         try? "".write(toFile: logPath, atomically: true, encoding: .utf8)
         loadConfig()
         parseCliArgs()
-        writeLog("launched v3.0.0 host=\(config.host) backup=\(config.backupHost ?? "") port=\(config.port) tokenLen=\(config.token.count)")
+        writeLog("launched v3.0.1 host=\(config.host) backup=\(config.backupHost ?? "") port=\(config.port) tokenLen=\(config.token.count)")
         setupStatusBar()
         let trusted = promptAccessibilityIfNeeded(prompt: true)
+        lastReportedAxTrusted = trusted
         writeLog("accessibility trusted=\(trusted)")
         startClipboardWatcher()
+        startAccessibilityWatcher()
         startBonjourBrowser()
 
         if !config.token.isEmpty && config.host != "127.0.0.1" {
@@ -121,6 +127,8 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     func applicationWillTerminate(_ notification: Notification) {
         pasteboardTimer?.invalidate()
+        axPollTimer?.invalidate()
+        releaseAllInputs()
         browser?.cancel()
         connection?.cancel()
     }
@@ -180,6 +188,10 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         let pairItem = NSMenuItem(title: "配对 / 修改 Windows 连接…", action: #selector(openPairingDialog), keyEquivalent: "p")
         pairItem.target = self
         menu.addItem(pairItem)
+
+        let resetPairItem = NSMenuItem(title: "取消配对并重置配置", action: #selector(resetPairing), keyEquivalent: "")
+        resetPairItem.target = self
+        menu.addItem(resetPairItem)
 
         let discoveredRoot = NSMenuItem(title: "发现的 Windows 电脑", action: nil, keyEquivalent: "")
         discoveredMenu = NSMenu()
@@ -333,6 +345,20 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     // MARK: - Native GUI Pairing Dialog
 
     @objc private func openPairingDialog() {
+        showPairingDialog()
+    }
+
+    @objc private func resetPairing() {
+        writeLog("reset pairing requested")
+        try? FileManager.default.removeItem(at: configURL)
+        config = CompanionConfig(host: "127.0.0.1", backupHost: nil, port: 24810, token: "")
+        reconnectWork?.cancel()
+        connection?.cancel()
+        isConnected = false
+        lastErrorText = ""
+        activeTargetHost = ""
+        releaseAllInputs()
+        updateStatusUI()
         showPairingDialog()
     }
 
@@ -601,6 +627,7 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                 self.isConnected = false
                 self.lastErrorText = "等待网络/权限：\(err.localizedDescription)"
                 self.writeLog("state=waiting (\(targetHost)): \(err)")
+                DispatchQueue.main.async { self.releaseAllInputs() }
                 self.updateStatusUI()
                 // 给 macOS 15+ 本地网络弹窗留出授权时间，6 秒未恢复再切换备用地址重连
                 self.scheduleReconnect(delay: 6.0)
@@ -608,11 +635,13 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                 self.isConnected = false
                 self.lastErrorText = "连接失败：\(err.localizedDescription)"
                 self.writeLog("state=failed (\(targetHost)): \(err)")
+                DispatchQueue.main.async { self.releaseAllInputs() }
                 self.updateStatusUI()
                 self.scheduleReconnect(delay: 2.0)
             case .cancelled:
                 self.isConnected = false
                 self.writeLog("state=cancelled (\(targetHost))")
+                DispatchQueue.main.async { self.releaseAllInputs() }
                 self.updateStatusUI()
             default:
                 break
@@ -642,11 +671,14 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     private func sendHello() {
         let name = Host.current().localizedName ?? "Mac"
+        let trusted = AXIsProcessTrusted()
+        lastReportedAxTrusted = trusted
         sendJSON([
             "type": "hello",
             "version": 1,
             "token": config.token,
             "deviceName": name,
+            "axTrusted": trusted,
         ])
     }
 
@@ -663,6 +695,7 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             }
             if isComplete || error != nil {
                 self.isConnected = false
+                DispatchQueue.main.async { self.releaseAllInputs() }
                 self.updateStatusUI()
                 self.scheduleReconnect()
                 return
@@ -682,6 +715,9 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             writeLog("handshake welcome ok")
             lastErrorText = ""
             updateStatusUI()
+            if !AXIsProcessTrusted() {
+                DispatchQueue.main.async { self.promptReauthorizeAccessibilityIfNeeded() }
+            }
         case "error":
             let reason = (obj["reason"] as? String) ?? "unknown"
             writeLog("server error: \(reason)")
@@ -725,8 +761,82 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             if let text = obj["text"] as? String, !text.isEmpty {
                 DispatchQueue.main.async { self.applyRemoteClipboard(text) }
             }
+        case "release_all":
+            DispatchQueue.main.async { self.releaseAllInputs() }
         default:
             break
+        }
+    }
+
+    private func startAccessibilityWatcher() {
+        axPollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            let trusted = AXIsProcessTrusted()
+            if trusted != self.lastReportedAxTrusted {
+                self.lastReportedAxTrusted = trusted
+                self.writeLog("accessibility changed trusted=\(trusted)")
+                if self.isConnected {
+                    self.sendJSON(["type": "status", "axTrusted": trusted])
+                }
+                if trusted {
+                    self.hasAlertedAxInvalid = false
+                }
+                self.updateStatusUI()
+            }
+        }
+    }
+
+    private func promptReauthorizeAccessibilityIfNeeded() {
+        guard !AXIsProcessTrusted(), !hasAlertedAxInvalid, !pairingDialogOpen else { return }
+        hasAlertedAxInvalid = true
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Airflow Companion 需要重新授权辅助功能"
+        alert.informativeText = "检测到当前辅助功能权限未生效（更新 App 后 macOS 会使旧授权失效，即使列表里看起来仍勾选）。\n\n请点击下方按钮打开系统设置 → 隐私与安全性 → 辅助功能：\n1. 选中 Airflow Companion 并点左下角「-」移除；\n2. 再点「+」重新添加并开启开关。"
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "打开辅助功能设置")
+        alert.addButton(withTitle: "稍后")
+        if alert.runModal() == .alertFirstButtonReturn,
+           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func releaseAllInputs() {
+        let pt = currentCursorLocation()
+        var hadAny = !pressedKeycodes.isEmpty || leftButtonDown || rightButtonDown
+        if leftButtonDown {
+            leftButtonDown = false
+            if let ev = CGEvent(mouseEventSource: eventSource, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+        if rightButtonDown {
+            rightButtonDown = false
+            if let ev = CGEvent(mouseEventSource: eventSource, mouseType: .rightMouseUp, mouseCursorPosition: pt, mouseButton: .right) {
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+        let held = pressedKeycodes
+        pressedKeycodes.removeAll()
+        for code in held {
+            if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: code, keyDown: false) {
+                if modifierKeycodes.contains(code) {
+                    ev.type = .flagsChanged
+                }
+                ev.flags = []
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+        if hadAny {
+            for modCode in modifierKeycodes {
+                if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: modCode, keyDown: false) {
+                    ev.type = .flagsChanged
+                    ev.flags = []
+                    ev.post(tap: .cghidEventTap)
+                }
+            }
+            writeLog("released all held Mac inputs")
         }
     }
 
@@ -859,6 +969,11 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     private func injectKey(code: CGKeyCode, down: Bool, mods: [String]) {
+        if down {
+            pressedKeycodes.insert(code)
+        } else {
+            pressedKeycodes.remove(code)
+        }
         guard let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: code, keyDown: down) else {
             return
         }

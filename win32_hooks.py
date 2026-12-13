@@ -244,6 +244,11 @@ class _SystemCursorHider:
         user32.SystemParametersInfoW(SPI_SETCURSORS, 0, None, 0)
         self._hidden = False
 
+    def force_restore(self) -> None:
+        """无条件恢复系统默认光标，防止历史异常退出留下隐身指针。"""
+        user32.SystemParametersInfoW(SPI_SETCURSORS, 0, None, 0)
+        self._hidden = False
+
 
 _CURSOR_HIDER = _SystemCursorHider()
 atexit.register(_CURSOR_HIDER.restore)
@@ -409,6 +414,11 @@ class GlobalHotkeyHook:
                 self._swallow_toggle_up = False
                 return 1
 
+            if not is_down and not self._capture_active_fn() and vk in self._held_vks:
+                self._held_vks.discard(vk)
+                if self._key_forward_callback:
+                    self._key_forward_callback(vk, False, self._held_mods())
+
             if self._is_foreground_ours():
                 if vk == toggle_vk and self._toggle_capture_callback:
                     if is_down:
@@ -425,11 +435,15 @@ class GlobalHotkeyHook:
                 if self._capture_active_fn():
                     if is_down:
                         self._held_vks.add(vk)
-                    else:
+                        if self._key_forward_callback:
+                            self._key_forward_callback(vk, True, self._held_mods())
+                        return 1
+                    if vk in self._held_vks:
                         self._held_vks.discard(vk)
-                    if self._key_forward_callback:
-                        self._key_forward_callback(vk, is_down, self._held_mods())
-                    return 1
+                        if self._key_forward_callback:
+                            self._key_forward_callback(vk, False, self._held_mods())
+                        return 1
+                    return user32.CallNextHookEx(self._handle, n_code, w_param, l_param)
 
                 if is_down and not self._has_other_modifier():
                     if vk == VK_F1 and self._settings_callback:
@@ -488,8 +502,19 @@ class GlobalMouseHook:
             from link_protocol import normalize_point as normalize_point_fn
         self._normalize_point = normalize_point_fn
         self._log_fn = log_fn or (lambda _m: None)
+        self._held_buttons: set[str] = set()
+        self._swallow_click_up = False
         self._handle = None
         self._proc = _LowLevelHookProc(self._callback)
+
+    def release_all_buttons(self) -> None:
+        """退出接管或窗口关闭时释放所有仍按住的鼠标键。"""
+        if not self._held_buttons:
+            return
+        buttons = list(self._held_buttons)
+        self._held_buttons.clear()
+        for btn in buttons:
+            self._link.send_mouse_button_rel(btn, False)
 
     def _is_foreground_ours(self) -> bool:
         return is_window_owned_by_us(
@@ -500,6 +525,9 @@ class GlobalMouseHook:
         if n_code == 0 and not self._dialog_check() and self._is_foreground_ours():
             info = ctypes.cast(l_param, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
             if (info.flags & 0x01) == 0:
+                if w_param == WM_LBUTTONUP and self._swallow_click_up:
+                    self._swallow_click_up = False
+                    return 1
                 if self._capture_active_fn():
                     if w_param == WM_MOUSEMOVE:
                         ax, ay = self._anchor_fn()
@@ -509,15 +537,25 @@ class GlobalMouseHook:
                             speed = float(self._mouse_speed_fn())
                             self._link.send_mouse_delta(dx * speed, dy * speed)
                         return 1
-                    if w_param in (WM_LBUTTONDOWN, WM_LBUTTONUP):
-                        self._link.send_mouse_button_rel("left", w_param == WM_LBUTTONDOWN)
-                        return 1
-                    if w_param in (WM_RBUTTONDOWN, WM_RBUTTONUP):
-                        self._link.send_mouse_button_rel("right", w_param == WM_RBUTTONDOWN)
-                        return 1
-                    if w_param in (WM_MBUTTONDOWN, WM_MBUTTONUP):
-                        self._link.send_mouse_button_rel("middle", w_param == WM_MBUTTONDOWN)
-                        return 1
+                    btn_map = {
+                        WM_LBUTTONDOWN: ("left", True),
+                        WM_LBUTTONUP: ("left", False),
+                        WM_RBUTTONDOWN: ("right", True),
+                        WM_RBUTTONUP: ("right", False),
+                        WM_MBUTTONDOWN: ("middle", True),
+                        WM_MBUTTONUP: ("middle", False),
+                    }
+                    if w_param in btn_map:
+                        btn, down = btn_map[w_param]
+                        if down:
+                            self._held_buttons.add(btn)
+                            self._link.send_mouse_button_rel(btn, True)
+                            return 1
+                        if btn in self._held_buttons:
+                            self._held_buttons.discard(btn)
+                            self._link.send_mouse_button_rel(btn, False)
+                            return 1
+                        return user32.CallNextHookEx(self._handle, n_code, w_param, l_param)
                     if w_param == WM_MOUSEWHEEL:
                         delta = ctypes.c_short((info.mouseData >> 16) & 0xFFFF).value
                         sign = 1 if self._natural_scroll_fn() else -1
@@ -535,6 +573,7 @@ class GlobalMouseHook:
                     cy = info.pt.y - origin.y
                     vx, vy, vw, vh = self._video_rect_fn()
                     if self._normalize_point(cx, cy, vx, vy, vw, vh) is not None:
+                        self._swallow_click_up = True
                         self._enter_capture_callback()
                         return 1
         return user32.CallNextHookEx(self._handle, n_code, w_param, l_param)

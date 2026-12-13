@@ -26,6 +26,7 @@ class AirflowLinkServer(QObject):
     connected_changed = pyqtSignal(bool, str)
     clipboard_received = pyqtSignal(str)
     rtt_updated = pyqtSignal(float)
+    ax_trusted_changed = pyqtSignal(bool)
 
     def __init__(self, parent=None, log_fn=None):
         super().__init__(parent)
@@ -43,6 +44,7 @@ class AirflowLinkServer(QObject):
         self._token: str = ""
         self._peer_label: str = ""
         self._connected: bool = False
+        self._peer_ax_trusted: bool = True
         self._last_move_ts: float = 0.0
         self._delta_lock = threading.Lock()
         self._pending_dx: float = 0.0
@@ -65,6 +67,10 @@ class AirflowLinkServer(QObject):
     @property
     def peer_label(self) -> str:
         return self._peer_label
+
+    @property
+    def peer_ax_trusted(self) -> bool:
+        return self._peer_ax_trusted
 
     def start(self, port: int = DEFAULT_LINK_PORT, token: str = "",
               device_name: str = "Airflow", advertise_mdns: bool = False) -> tuple[bool, str]:
@@ -181,8 +187,16 @@ class AirflowLinkServer(QObject):
         changed = (state != self._connected) or (label != self._peer_label)
         self._connected = state
         self._peer_label = label if state else ""
+        if not state:
+            self._set_ax_trusted(True)
         if changed:
             self.connected_changed.emit(state, self._peer_label)
+
+    def _set_ax_trusted(self, trusted: bool) -> None:
+        trusted = bool(trusted)
+        if trusted != self._peer_ax_trusted:
+            self._peer_ax_trusted = trusted
+            self.ax_trusted_changed.emit(trusted)
 
     def _enqueue(self, payload: dict) -> None:
         if not self._connected or self._stop_event.is_set():
@@ -265,6 +279,23 @@ class AirflowLinkServer(QObject):
             return
         self._last_sent_clip = text
         self._enqueue({"type": "clipboard", "text": text})
+
+    def send_release_all(self, sync: bool = False) -> None:
+        """通知 Mac 立即释放全部已按下键位、修饰键与鼠标按键。"""
+        if not self._connected:
+            return
+        payload = {"type": "release_all"}
+        if sync:
+            raw = encode_msg(payload)
+            with self._lock:
+                cli = self._client_sock
+                if cli is not None:
+                    try:
+                        cli.sendall(raw)
+                    except OSError:
+                        pass
+            return
+        self._enqueue(payload)
 
     def _sender_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -378,8 +409,13 @@ class AirflowLinkServer(QObject):
                             return
                         authed = True
                         dev = str(msg.get("deviceName") or "Mac").strip()
+                        ax = msg.get("axTrusted")
+                        if isinstance(ax, bool):
+                            self._set_ax_trusted(ax)
+                        else:
+                            self._set_ax_trusted(True)
                         label = f"{dev} ({peer_ip})"
-                        self._log_fn(f"airflow link: authenticated {label}")
+                        self._log_fn(f"airflow link: authenticated {label} ax_trusted={self._peer_ax_trusted}")
                         self._set_connected(True, label)
                         try:
                             conn.sendall(encode_msg({
@@ -390,6 +426,11 @@ class AirflowLinkServer(QObject):
                             return
                     elif not authed:
                         return
+                    elif mtype == "status":
+                        ax = msg.get("axTrusted")
+                        if isinstance(ax, bool):
+                            self._log_fn(f"airflow link: status ax_trusted={ax}")
+                            self._set_ax_trusted(ax)
                     elif mtype == "clipboard":
                         text = msg.get("text")
                         if isinstance(text, str) and text:
