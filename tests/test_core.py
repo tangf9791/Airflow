@@ -679,12 +679,113 @@ def test_fractional_delta_and_v2120_config_validation():
         link_toggle_key="bad",
         link_mouse_speed=99.0,
         link_natural_scroll=False,
+        link_require_stream=False,
     )
     config._sanitize(s)
     assert s.link_keymap_preset == "mac_physical"
     assert s.link_toggle_key == "F4"
     assert s.link_mouse_speed == 1.0
     assert s.link_natural_scroll is False
+    assert s.link_require_stream is False
+
+
+def test_win32_is_window_owned_by_us(monkeypatch):
+    import win32_hooks
+
+    class _FakeUser32:
+        def GetAncestor(self, hwnd, _ga):
+            return 100 if hwnd == 101 else 999
+
+        def GetWindowThreadProcessId(self, hwnd, pid_ptr):
+            import ctypes
+            pid = ctypes.cast(pid_ptr, ctypes.POINTER(ctypes.c_ulong))
+            pid[0] = 4242 if hwnd == 202 else 7777
+            return 1
+
+    monkeypatch.setattr(win32_hooks, "user32", _FakeUser32())
+    assert win32_hooks.is_window_owned_by_us(0, 100, 4242) is False
+    assert win32_hooks.is_window_owned_by_us(100, 100, 4242) is True
+    assert win32_hooks.is_window_owned_by_us(101, 100, 4242) is True
+    assert win32_hooks.is_window_owned_by_us(202, 100, 4242) is True
+    assert win32_hooks.is_window_owned_by_us(303, 100, 4242) is False
+
+
+def test_stream_gated_capture_and_settings_preservation(monkeypatch):
+    _qapp()
+    monkeypatch.setattr(airflow_main, "log", lambda _m: None)
+    monkeypatch.setattr(airflow_main, "save_settings", lambda _s: None)
+    s = config.Settings(
+        connect_sound=False,
+        tray_enabled=False,
+        status_overlay=False,
+        link_enabled=False,
+        link_require_stream=True,
+    )
+    dlg = SettingsDialog(s, is_streaming=False)
+    try:
+        assert dlg.require_stream_check.isChecked() is True
+        dlg.require_stream_check.setChecked(False)
+        assert dlg.result_settings().link_require_stream is False
+    finally:
+        dlg.close()
+
+    win = airflow_main.ReceiverWindow(s, no_uxplay=True)
+    try:
+        win._link._connected = True
+        win._connected = False
+        win._toggle_mac_capture()
+        assert win._mac_input_active is False
+        assert "未在投屏" in win._toast_text
+    finally:
+        win._link._connected = False
+        win._shutting_down = True
+        win._link.stop()
+        win._overlay.close()
+        win.close()
+
+
+def test_lanshare_dmg_and_pairing_page():
+    page = lanshare.render_share_page("192.168.10.40", 8123, 24810, "918273")
+    assert "918273" in page
+    assert "/Airflow-Companion.dmg" in page
+    assert "companion.sh" in page
+    assert "192.168.10.40:24810" in page
+
+
+def test_mac_companion_v300_autodiscovery_and_guards():
+    swift = kvm.mac_asset_text("AirflowCompanion.swift")
+    assert swift is not None
+    assert "NWBrowser" in swift
+    assert "_airflow-link._tcp" in swift
+    assert "LaunchAgents" in swift
+    assert "NSAlert" in swift
+    assert "CGWarpMouseCursorPosition" not in swift
+    assert "localEventsSuppressionInterval = 0.0" in swift
+    assert "mouse_delta" in swift
+
+    sh = kvm.mac_asset_text("setup-companion.sh")
+    assert sh is not None
+    assert "NSBonjourServices" in sh
+    assert "3.0.0" in sh
+
+
+def test_runtime_ops_onedir_and_mdns_helpers(tmp_path, monkeypatch):
+    import runtime_ops
+
+    app_dir = tmp_path / "Airflow"
+    internal = app_dir / "_internal"
+    ux_exe = internal / "uxplay" / "uxplay.exe"
+    ux_exe.parent.mkdir(parents=True)
+    ux_exe.write_bytes(b"mz")
+
+    assert runtime_ops._is_onedir_meipass(app_dir, internal) is True
+    assert runtime_ops._is_onedir_meipass(app_dir, tmp_path / "_MEI12345") is False
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(app_dir / "Airflow.exe"), raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(internal), raising=False)
+    assert runtime_ops.ensure_uxplay_runtime("3.0.0") == ux_exe
+    assert runtime_ops.resolve_uxplay() == ux_exe
 
 
 

@@ -1,33 +1,19 @@
 # -*- coding: utf-8 -*-
-"""Airflow —— Windows AirPlay 镜像接收器（iPad 投屏接收端）。
+"""Airflow —— Windows AirPlay 镜像接收器 & Mac 原生键鼠伴侣。
 
 核心机制：
-  * 启动时在后台拉起开源 uxplay.exe（子进程），接收 iPad 的 AirPlay 镜像；
-  * 默认把 uxplay 的视频窗口内嵌进本程序自己的窗口（全屏或窗口模式）；
-  * 按 F1 打开设置面板（视频尺寸/画质/帧率、全屏/窗口、设备名、开机自启等）；
-  * 按 ESC / Q（全局热键，任何窗口聚焦时都有效）立即安全终止 uxplay 并退出；
-  * 捕获窗口关闭事件（Alt+F4），退出时保证 uxplay 进程被清理干净。
-
-设置保存在 %APPDATA%\\Airflow\\config.json；环境变量可临时覆盖。
-
-用法：
-  python main.py                 # 内嵌模式（默认）
-  python main.py --standalone    # uxplay 自带全屏窗口（等价于 uxplay -fs ...）
-  python main.py --no-uxplay     # 不启动 uxplay（仅测试窗口/热键）
-  python main.py --smoke 6       # 6 秒后自动退出（自动化测试用）
-  python main.py --screenshot a.png  # 启动约 2 秒后保存整屏截图（调试用）
+  * --onedir 极速启动 + 后台线程初始化网络/Bonjour/防火墙，启动即展示画面；
+  * 启动内置开源 uxplay.exe（子进程），接收 iPad / Mac 的系统原生 AirPlay 镜像；
+  * 默认内嵌视频窗口（全屏拉伸 / 等比缩放 / 1:1 扩展屏），按 F2 随时切换；
+  * 配合 macOS 原生 Airflow Companion（mDNS 自动发现 + 6 位配对码），按 F4 接管/释放 Mac 键鼠与双向剪贴板；
+  * 按 F1 打开设置面板，按 F5 重启投屏服务，按 ESC / Q 安全退出。
 """
 
 from __future__ import annotations
 
-import atexit
 import ctypes
 import os
-import plistlib
-import re
 import shlex
-import subprocess
-import shutil
 import sys
 import tempfile
 import time
@@ -35,7 +21,7 @@ from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
 
-from PyQt6.QtCore import QProcess, QProcessEnvironment, Qt, QTimer
+from PyQt6.QtCore import QProcess, QProcessEnvironment, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QGuiApplication, QIcon, QPixmap
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QDialog, QHBoxLayout, QLabel, QMenu, QPushButton,
@@ -44,37 +30,62 @@ from PyQt6.QtWidgets import (
 
 from airflow_link import AirflowLinkServer
 from config import APP_NAME, Settings, load_settings, save_settings, set_autostart
-from kvm import extract_portable, portable_dir, resolve_deskflow
+from kvm import resolve_deskflow
 from lanshare import LanShare
-from link_protocol import TOGGLE_KEY_VK, normalize_point
+from link_protocol import TOGGLE_KEY_VK
 from netutil import is_lan_ipv4, local_ip
+from runtime_ops import (
+    FIREWALL_LINK_RULE,
+    FIREWALL_RULE,
+    _classify_uxplay_event,
+    _parse_firewall_rule_ok,
+    _parse_fps_plist,
+    bonjour_installed,
+    check_airplay_mdns,
+    ensure_bonjour_running,
+    ensure_firewall_rule,
+    ensure_link_firewall_rule,
+    ensure_uxplay_runtime,
+    find_bonjour_msi,
+    gstreamer_env,
+    install_bonjour,
+    kill_orphan_uxplay,
+    resolve_uxplay,
+    restart_bonjour,
+    runtime_dir,
+)
 from settings_dialog import SettingsDialog
+from win32_hooks import (
+    _ARROW_CURSOR,
+    _CURSOR_HIDER,
+    GWL_EXSTYLE,
+    HWND_NOTOPMOST,
+    HWND_TOPMOST,
+    PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND,
+    SWP_NOACTIVATE,
+    SWP_NOMOVE,
+    SWP_NOSIZE,
+    SWP_NOZORDER,
+    VK_F4,
+    WM_CLOSE,
+    WM_POWERBROADCAST,
+    WS_EX_TOPMOST,
+    GlobalHotkeyHook,
+    GlobalMouseHook,
+    embed_sdl_window,
+    find_windows_of_pid,
+    get_window_class,
+    is_window_owned_by_us,
+    kernel32,
+    shell32,
+    user32,
+)
+from win32_hooks import set_prevent_sleep as _win32_set_prevent_sleep
 
-APP_VERSION = "2.12.0"
+APP_VERSION = "3.0.0"
 LOG_FILE = Path(tempfile.gettempdir()) / "Airflow.log"
 _MAX_LOG_BYTES = 2 * 1024 * 1024
-
-VK_F1 = 0x70
-VK_F2 = 0x71
-VK_F3 = 0x72
-VK_F4 = 0x73
-VK_F5 = 0x74
-VK_TAB = 0x09
-VK_LEFT = 0x25
-VK_RIGHT = 0x27
-VK_SHIFT = 0x10
-VK_LSHIFT = 0xA0
-VK_RSHIFT = 0xA1
-VK_CONTROL = 0x11
-VK_LCONTROL = 0xA2
-VK_RCONTROL = 0xA3
-VK_MENU = 0x12
-VK_LMENU = 0xA4
-VK_RMENU = 0xA5
-VK_LWIN = 0x5B
-VK_RWIN = 0x5C
-IDC_ARROW = 32512
-SPI_SETCURSORS = 0x0057
 
 
 def log(msg: str) -> None:
@@ -91,919 +102,54 @@ def log(msg: str) -> None:
         pass
 
 
-FIREWALL_RULE = "Airflow uxplay"
-FIREWALL_LINK_RULE = "Airflow Link"
-
-
-def runtime_dir() -> Path:
-    """固定运行目录（LOCALAPPDATA/Airflow），避免每次运行都换临时路径。"""
-    base = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
-    return base
-
-
-def ensure_uxplay_runtime() -> Path | None:
-    """把内置 uxplay 复制到固定目录（每个版本只做一次）。
-
-    这样 uxplay.exe 路径永远不变，防火墙放行规则一次添加后长期有效；
-    也避免每次运行新临时目录导致规则越积越多、误点取消生成 Block 规则。
-    """
-    stable = runtime_dir() / "uxplay"
-    exe = stable / "uxplay.exe"
-    marker = stable / ".bundle-version"
-    meipass = Path(getattr(sys, "_MEIPASS", ""))
-    src = meipass / "uxplay" if meipass else None
-    if src is not None and src.is_dir():
-        try:
-            fresh = (exe.is_file() and marker.is_file()
-                     and marker.read_text(encoding="utf-8", errors="ignore").strip() == APP_VERSION)
-        except OSError:
-            fresh = False
-        if not fresh:
-            log(f"runtime: 复制 uxplay 到固定目录 {stable}")
-            try:
-                stable.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(src, stable, dirs_exist_ok=True)
-                marker.write_text(APP_VERSION, encoding="utf-8")
-                log("runtime: 复制完成")
-            except (OSError, shutil.Error) as exc:
-                # 常见原因：旧 uxplay 进程占用了文件；直接沿用现有副本即可
-                log(f"runtime: 复制失败（{exc}），继续使用现有文件")
-    return exe if exe.is_file() else None
-
-
-def kill_orphan_uxplay() -> None:
-    """清理没有 Airflow 托管的残留 uxplay（上次异常退出留下的）。"""
-    try:
-        res = subprocess.run(["taskkill", "/IM", "uxplay.exe", "/F"],
-                             capture_output=True, text=True, timeout=15,
-                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        if res.returncode == 0:
-            log("清理残留 uxplay 进程")
-    except (OSError, subprocess.SubprocessError):
-        pass
-
-
-def _parse_firewall_rule_ok(output: str, exe_path: str) -> bool:
-    """解析 netsh show rule verbose 输出，判断放行规则是否启用且指向目标 exe。"""
-    if not output or not exe_path:
-        return False
-    text = output.lower()
-    if exe_path.lower() not in text:
-        return False
-    if "allow" not in text and "允许" not in text:
-        return False
-    for line in text.splitlines():
-        if ":" in line:
-            key, val = line.split(":", 1)
-            k = key.strip()
-            v = val.strip()
-            if k in ("enabled", "已启用") and v in ("no", "否"):
-                return False
-    return True
-
-
-def _firewall_rule_ok(exe: Path) -> bool:
-    """检查放行规则是否已存在且指向当前 exe。"""
-    try:
-        res = subprocess.run(
-            ["netsh", "advfirewall", "firewall", "show", "rule",
-             f"name={FIREWALL_RULE}", "verbose"],
-            capture_output=True, text=True, timeout=20,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    if res.returncode != 0:
-        return False
-    return _parse_firewall_rule_ok(res.stdout or "", str(exe))
-
-
-def ensure_firewall_rule(exe: Path) -> None:
-    """确保 uxplay 的入站放行规则存在（只需一次管理员确认）。"""
-    if _firewall_rule_ok(exe):
-        return
-    log("firewall: 添加 uxplay 放行规则（如弹出 UAC 请点“是”）")
-    args = (f'/c netsh advfirewall firewall delete rule name="{FIREWALL_RULE}" >nul 2>&1 & '
-            f'netsh advfirewall firewall add rule name="{FIREWALL_RULE}" dir=in action=allow '
-            f'program="{exe}" enable=yes profile=any')
-    try:
-        shell32.ShellExecuteW(None, "runas", "cmd.exe", args, None, 0)
-    except OSError as exc:
-        log(f"firewall: 调用失败 {exc}")
-
-
-def ensure_link_firewall_rule(exe: Path) -> None:
-    """确保 Airflow.exe 的伴侣/局域网分享入站规则存在（仅打包版，只需一次 UAC）。"""
-    try:
-        res = subprocess.run(
-            ["netsh", "advfirewall", "firewall", "show", "rule",
-             f"name={FIREWALL_LINK_RULE}", "verbose"],
-            capture_output=True, text=True, timeout=20,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if res.returncode == 0 and _parse_firewall_rule_ok(res.stdout or "", str(exe)):
-            return
-    except (OSError, subprocess.SubprocessError):
-        return
-    log("firewall: 添加 Airflow Link 放行规则（如弹出 UAC 请点“是”）")
-    args = (f'/c netsh advfirewall firewall delete rule name="{FIREWALL_LINK_RULE}" >nul 2>&1 & '
-            f'netsh advfirewall firewall add rule name="{FIREWALL_LINK_RULE}" dir=in action=allow '
-            f'program="{exe}" enable=yes profile=any')
-    try:
-        shell32.ShellExecuteW(None, "runas", "cmd.exe", args, None, 0)
-    except OSError as exc:
-        log(f"firewall: Airflow Link 调用失败 {exc}")
-
-
-def _bonjour_state() -> str:
-    """查询 Bonjour Service 状态：MISSING | RUNNING | STOP_PENDING | START_PENDING | STOPPED | UNKNOWN。"""
-    try:
-        res = subprocess.run(
-            ["sc", "query", "Bonjour Service"],
-            capture_output=True, text=True, timeout=15,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except (OSError, subprocess.SubprocessError):
-        return "UNKNOWN"
-    if res.returncode != 0:
-        return "MISSING"
-    out = (res.stdout or "").upper()
-    for state in ("STOP_PENDING", "START_PENDING", "RUNNING", "STOPPED"):
-        if state in out:
-            return state
-    return "UNKNOWN"
-
-
-def _wait_bonjour_running(timeout: float = 12.0) -> bool:
-    """轮询等待 Bonjour Service 进入 RUNNING 状态。"""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if _bonjour_state() == "RUNNING":
-            return True
-        app = QApplication.instance()
-        if app is not None:
-            app.processEvents()
-        time.sleep(0.4)
-    return _bonjour_state() == "RUNNING"
-
-
-def restart_bonjour() -> bool:
-    """重启 Bonjour 服务（需管理员），清除 IP 变化后残留的 mDNS 注册并等待就绪。"""
-    log("bonjour: 重启服务以刷新 mDNS 注册")
-    try:
-        rc = shell32.ShellExecuteW(
-            None, "runas", "cmd.exe",
-            '/c net stop "Bonjour Service" /y & taskkill /IM mDNSResponder.exe /F >nul 2>&1 & net start "Bonjour Service"',
-            None, 0,
-        )
-        if not rc or int(rc) <= 32:
-            log(f"bonjour: 重启授权失败 rc={rc}")
-            return False
-    except OSError as exc:
-        log(f"bonjour: 重启失败 {exc}")
-        return False
-    ok = _wait_bonjour_running(15.0)
-    log(f"bonjour: 重启后状态={_bonjour_state()} (ok={ok})")
-    return ok
-
-
-def ensure_bonjour_running() -> bool:
-    """Bonjour 服务若存在但未运行，尝试启动并等待其进入 RUNNING。"""
-    state = _bonjour_state()
-    if state == "RUNNING":
-        return True
-    if state == "MISSING":
-        return False  # 未安装，交给 Bonjour 自动安装流程
-    if state in ("START_PENDING", "STOP_PENDING"):
-        log(f"bonjour: 当前状态 {state}，等待过渡完成")
-        if _wait_bonjour_running(6.0):
-            return True
-        state = _bonjour_state()
-    log(f"bonjour: 服务未运行（{state}），尝试启动")
-    if state == "STOP_PENDING":
-        try:
-            rc = shell32.ShellExecuteW(
-                None, "runas", "cmd.exe",
-                '/c taskkill /IM mDNSResponder.exe /F >nul 2>&1 & sc start "Bonjour Service"',
-                None, 0,
-            )
-            if rc and int(rc) > 32:
-                return _wait_bonjour_running(10.0)
-        except OSError as exc:
-            log(f"bonjour: 强启失败 {exc}")
-        return False
-    try:
-        subprocess.run(
-            ["sc", "start", "Bonjour Service"], capture_output=True, timeout=15,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except (OSError, subprocess.SubprocessError):
-        pass
-    if _wait_bonjour_running(4.0):
-        return True
-    try:
-        rc = shell32.ShellExecuteW(
-            None, "runas", "cmd.exe", '/c sc start "Bonjour Service"', None, 0,
-        )
-        if rc and int(rc) > 32:
-            return _wait_bonjour_running(10.0)
-    except OSError as exc:
-        log(f"bonjour: 提权启动失败 {exc}")
-    return _bonjour_state() == "RUNNING"
-
-
-def resolve_uxplay() -> Path | None:
-    """按优先级查找 uxplay.exe（打包版：外部 uxplay\\ 子目录优先于内置副本）。"""
-    env = os.environ.get("UXPLAY_EXE")
-    if env and Path(env).is_file():
-        return Path(env)
-    if getattr(sys, "frozen", False):
-        app_dir = Path(sys.executable).resolve().parent
-        meipass = Path(getattr(sys, "_MEIPASS", app_dir))
-        candidates = [app_dir, app_dir / "uxplay", runtime_dir() / "uxplay",
-                      meipass / "uxplay", Path.cwd()]
-    else:
-        app_dir = Path(__file__).resolve().parent
-        candidates = [app_dir, app_dir / "uxplay", Path.cwd()]
-    for d in candidates:
-        p = d / "uxplay.exe"
-        if p.is_file():
-            return p
-    found = shutil.which("uxplay.exe")
-    return Path(found) if found else None
-
-
-def gstreamer_env(uxplay_path: Path) -> dict[str, str]:
-    """Windows 的 GStreamer 版 uxplay 需要指定插件/扫描器路径。
-
-    若 uxplay.exe 旁边带有 bin/、lib/gstreamer-1.0/ 等目录（常见的
-    预编译包布局），就自动补全这些环境变量，否则原样继承系统环境。
-    """
-    d = uxplay_path.parent
-    env: dict[str, str] = {}
-    if (d / "bin").is_dir():
-        env["PATH"] = str(d / "bin") + os.pathsep + os.environ.get("PATH", "")
-    if (d / "lib" / "gstreamer-1.0").is_dir():
-        env["GST_PLUGIN_PATH"] = str(d / "lib" / "gstreamer-1.0")
-    scanner = d / "libexec" / "gstreamer-1.0" / "gst-plugin-scanner.exe"
-    if scanner.is_file():
-        env["GST_PLUGIN_SCANNER"] = str(scanner)
-    schemas = d / "share" / "glib-2.0" / "schemas"
-    if schemas.is_dir():
-        env["GSETTINGS_SCHEMA_DIR"] = str(schemas)
-    return env
-
-
-# ================= 禁止自动熄屏 / 休眠 =================
-ES_CONTINUOUS = 0x80000000
-ES_SYSTEM_REQUIRED = 0x00000001
-ES_DISPLAY_REQUIRED = 0x00000002
-
-
 def set_prevent_sleep(enabled: bool) -> bool:
-    """开启/关闭“禁止自动熄屏与系统休眠”。
-
-    必须在程序的存活线程（Qt 主线程）上调用：请求随该线程结束自动释放。
-    """
-    flags = ES_CONTINUOUS | (ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED if enabled else 0)
-    ok = bool(kernel32.SetThreadExecutionState(flags))
-    log(f"prevent sleep: {enabled} (ok={ok})")
-    return ok
+    return _win32_set_prevent_sleep(enabled, log_fn=log)
 
 
-# ================= Apple Bonjour 自动安装 =================
-def bonjour_installed() -> bool:
-    """检查 Bonjour 服务是否已安装。"""
-    try:
-        res = subprocess.run(
-            ["sc", "query", "Bonjour Service"],
-            capture_output=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        return res.returncode == 0
-    except OSError:
-        return False
+class _StartupWorker(QThread):
+    """后台初始化线程：避免阻塞主窗口首帧渲染。"""
 
+    ready = pyqtSignal(dict)
 
-def find_bonjour_msi() -> Path | None:
-    app_dir = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
-    meipass = Path(getattr(sys, "_MEIPASS", app_dir))
-    for base in (app_dir, meipass, Path.cwd()):
-        p = base / "uxplay" / "third_party" / "Bonjour64.msi"
-        if p.is_file():
-            return p
-    return None
+    def __init__(self, settings: Settings):
+        super().__init__(None)
+        self._settings = settings
 
-
-def install_bonjour() -> bool:
-    """自动安装 Apple Bonjour（申请管理员权限，静默安装并等待完成）。"""
-    msi = find_bonjour_msi()
-    if msi is None:
-        log("bonjour: installer not found")
-        return False
-    log(f"bonjour: installing from {msi}")
-    args = f'/i "{msi}" /passive /norestart'
-    rc = shell32.ShellExecuteW(None, "runas", "msiexec.exe", args, None, 1)
-    if not rc or int(rc) <= 32:
-        log(f"bonjour: launch failed rc={rc}（用户取消或权限不足）")
-        return False
-    deadline = time.monotonic() + 240
-    while time.monotonic() < deadline:
-        if bonjour_installed():
-            log("bonjour: installed")
-            return True
-        QApplication.processEvents()
-        time.sleep(0.5)
-    log("bonjour: install timeout")
-    return bonjour_installed()
-
-
-# ================= Win32 辅助 =================
-user32 = ctypes.windll.user32
-kernel32 = ctypes.windll.kernel32
-shell32 = ctypes.windll.shell32
-
-# 熄屏/休眠抑制（见 set_prevent_sleep）
-kernel32.SetThreadExecutionState.argtypes = [ctypes.c_uint]
-kernel32.SetThreadExecutionState.restype = ctypes.c_uint
-
-GWL_STYLE = -16
-WS_CHILD = 0x40000000
-WS_VISIBLE = 0x10000000
-WS_POPUP = 0x80000000
-WS_CAPTION = 0x00C00000
-WS_THICKFRAME = 0x00040000
-SWP_NOSIZE = 0x0001
-SWP_NOMOVE = 0x0002
-SWP_NOZORDER = 0x0004
-SWP_NOACTIVATE = 0x0010
-GWL_EXSTYLE = -20
-WS_EX_TOPMOST = 0x00000008
-HWND_TOPMOST = -1
-HWND_NOTOPMOST = -2
-WM_CLOSE = 0x0010
-
-_EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-_enum_callbacks: list = []  # 保持回调引用，防止被 GC
-
-# ---- Win32 函数签名声明：防止 64 位句柄/指针被 ctypes 截断为 32 位 ----
-user32.EnumWindows.argtypes = [_EnumWindowsProc, wintypes.LPARAM]
-user32.EnumWindows.restype = wintypes.BOOL
-user32.IsWindowVisible.argtypes = [wintypes.HWND]
-user32.IsWindowVisible.restype = wintypes.BOOL
-user32.IsWindow.argtypes = [wintypes.HWND]
-user32.IsWindow.restype = wintypes.BOOL
-user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-user32.GetClassNameW.restype = ctypes.c_int
-user32.SetParent.argtypes = [wintypes.HWND, wintypes.HWND]
-user32.SetParent.restype = wintypes.HWND
-user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-user32.GetClientRect.restype = wintypes.BOOL
-user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-user32.GetWindowRect.restype = wintypes.BOOL
-user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
-                                ctypes.c_int, ctypes.c_int, wintypes.UINT]
-user32.SetWindowPos.restype = wintypes.BOOL
-user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-user32.ShowWindow.restype = wintypes.BOOL
-user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-user32.PostMessageW.restype = wintypes.BOOL
-user32.GetForegroundWindow.argtypes = []
-user32.GetForegroundWindow.restype = wintypes.HWND
-shell32.ShellExecuteW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR,
-                                  wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_int]
-shell32.ShellExecuteW.restype = ctypes.c_void_p
-user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
-user32.GetCursorPos.restype = wintypes.BOOL
-user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
-user32.SetCursorPos.restype = wintypes.BOOL
-user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
-user32.ClientToScreen.restype = wintypes.BOOL
-user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
-user32.GetAsyncKeyState.restype = ctypes.c_short
-user32.SetCursor.argtypes = [ctypes.c_void_p]
-user32.SetCursor.restype = ctypes.c_void_p
-user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
-user32.LoadCursorW.restype = ctypes.c_void_p
-user32.CreateCursor.argtypes = [
-    wintypes.HINSTANCE, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-    ctypes.c_void_p, ctypes.c_void_p,
-]
-user32.CreateCursor.restype = ctypes.c_void_p
-user32.CopyIcon.argtypes = [ctypes.c_void_p]
-user32.CopyIcon.restype = ctypes.c_void_p
-user32.DestroyCursor.argtypes = [ctypes.c_void_p]
-user32.DestroyCursor.restype = wintypes.BOOL
-user32.SetSystemCursor.argtypes = [ctypes.c_void_p, wintypes.DWORD]
-user32.SetSystemCursor.restype = wintypes.BOOL
-user32.SystemParametersInfoW.argtypes = [
-    wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT,
-]
-user32.SystemParametersInfoW.restype = wintypes.BOOL
-if hasattr(user32, "GetWindowLongPtrW"):
-    user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
-    user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
-    user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
-    user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
-else:
-    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
-    user32.GetWindowLongW.restype = ctypes.c_long
-    user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
-    user32.SetWindowLongW.restype = ctypes.c_long
-
-
-_ARROW_CURSOR = user32.LoadCursorW(None, IDC_ARROW)
-
-_SYSTEM_CURSOR_IDS = (
-    32512,  # OCR_NORMAL
-    32513,  # OCR_IBEAM
-    32514,  # OCR_WAIT
-    32515,  # OCR_CROSS
-    32516,  # OCR_UP
-    32642,  # OCR_SIZENWSE
-    32643,  # OCR_SIZENESW
-    32644,  # OCR_SIZEWE
-    32645,  # OCR_SIZENS
-    32646,  # OCR_SIZEALL
-    32648,  # OCR_NO
-    32649,  # OCR_HAND
-    32650,  # OCR_APPSTARTING
-)
-
-
-class _SystemCursorHider:
-    """接管 Mac 期间用 1x1 透明光标替换系统光标，彻底避免双光标冲突；退出/失焦立即恢复。"""
-
-    def __init__(self) -> None:
-        self._hidden = False
-
-    def hide(self) -> None:
-        if self._hidden:
+    def run(self) -> None:
+        installed = bonjour_installed()
+        if not installed:
+            self.ready.emit({"bonjour_installed": False, "bonjour_ok": False, "ip": ""})
             return
-        and_mask = (ctypes.c_ubyte * 1)(0xFF)
-        xor_mask = (ctypes.c_ubyte * 1)(0x00)
-        blank = user32.CreateCursor(None, 0, 0, 1, 1, and_mask, xor_mask)
-        if not blank:
-            return
+        kill_orphan_uxplay(log_fn=log)
+        exe = ensure_uxplay_runtime(APP_VERSION, log_fn=log)
+        if exe is not None:
+            ensure_firewall_rule(exe, log_fn=log)
+        if getattr(sys, "frozen", False) and self._settings.link_enabled:
+            ensure_link_firewall_rule(Path(sys.executable).resolve(), log_fn=log)
+        bonjour_ok = ensure_bonjour_running(log_fn=log, process_qt_events=False)
+        ip = local_ip(refresh=True)
+        self.ready.emit({
+            "bonjour_installed": True,
+            "bonjour_ok": bonjour_ok,
+            "ip": ip,
+        })
+
+
+class _FuncWorker(QThread):
+    """通用一次性后台任务线程（用于 mDNS 巡检或异步 Bonjour 重启）。"""
+
+    done = pyqtSignal(object)
+
+    def __init__(self, fn):
+        super().__init__(None)
+        self._fn = fn
+
+    def run(self) -> None:
         try:
-            for cid in _SYSTEM_CURSOR_IDS:
-                copy = user32.CopyIcon(blank)
-                if copy:
-                    user32.SetSystemCursor(copy, cid)
-            self._hidden = True
-        finally:
-            user32.DestroyCursor(blank)
-
-    def restore(self) -> None:
-        if not self._hidden:
-            return
-        user32.SystemParametersInfoW(SPI_SETCURSORS, 0, None, 0)
-        self._hidden = False
-
-
-_CURSOR_HIDER = _SystemCursorHider()
-atexit.register(_CURSOR_HIDER.restore)
-
-
-def find_windows_of_pid(pid: int) -> list[int]:
-    """返回指定进程拥有的可见顶层窗口 HWND 列表。"""
-    if not pid:
-        return []
-    found: list[int] = []
-
-    @_EnumWindowsProc
-    def cb(hwnd, _lparam):
-        if not user32.IsWindowVisible(hwnd):
-            return True
-        wpid = wintypes.DWORD()
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
-        if wpid.value == pid:
-            found.append(hwnd)
-        return True
-
-    _enum_callbacks.append(cb)
-    try:
-        user32.EnumWindows(cb, 0)
-    finally:
-        _enum_callbacks.remove(cb)
-    return found
-
-
-def get_window_class(hwnd: int) -> str:
-    buf = ctypes.create_unicode_buffer(256)
-    n = user32.GetClassNameW(hwnd, buf, 256)
-    return buf.value if n else ""
-
-
-def _get_style(hwnd: int) -> int:
-    if hasattr(user32, "GetWindowLongPtrW"):
-        return user32.GetWindowLongPtrW(hwnd, GWL_STYLE)
-    return user32.GetWindowLongW(hwnd, GWL_STYLE)
-
-
-def _set_style(hwnd: int, style: int) -> None:
-    if hasattr(user32, "SetWindowLongPtrW"):
-        user32.SetWindowLongPtrW(hwnd, GWL_STYLE, style)
-    else:
-        user32.SetWindowLongW(hwnd, GWL_STYLE, style)
-
-
-def embed_sdl_window(child_hwnd: int, parent_hwnd: int) -> None:
-    """把 uxplay（SDL/GStreamer）的视频窗口重新挂到本程序窗口下并铺满。"""
-    style = _get_style(child_hwnd)
-    style = (style & ~(WS_POPUP | WS_CAPTION | WS_THICKFRAME)) | WS_CHILD | WS_VISIBLE
-    _set_style(child_hwnd, style)
-    user32.SetParent(child_hwnd, parent_hwnd)
-    rect = wintypes.RECT()
-    user32.GetClientRect(parent_hwnd, ctypes.byref(rect))
-    user32.SetWindowPos(child_hwnd, 0, 0, 0, rect.right, rect.bottom,
-                        SWP_NOZORDER | SWP_NOACTIVATE)
-    user32.ShowWindow(child_hwnd, 5)  # SW_SHOW
-
-
-# ================= 全局键盘 / 鼠标钩子 =================
-WH_KEYBOARD_LL = 13
-WH_MOUSE_LL = 14
-WM_KEYDOWN = 0x0100
-WM_KEYUP = 0x0101
-WM_SYSKEYDOWN = 0x0104
-WM_SYSKEYUP = 0x0105
-WM_MOUSEMOVE = 0x0200
-WM_LBUTTONDOWN = 0x0201
-WM_LBUTTONUP = 0x0202
-WM_RBUTTONDOWN = 0x0204
-WM_RBUTTONUP = 0x0205
-WM_MBUTTONDOWN = 0x0207
-WM_MBUTTONUP = 0x0208
-WM_MOUSEWHEEL = 0x020A
-WM_MOUSEHWHEEL = 0x020E
-VK_ESCAPE = 0x1B
-VK_Q = 0x51
-
-
-class _KBDLLHOOKSTRUCT(ctypes.Structure):
-    _fields_ = [
-        ("vkCode", wintypes.DWORD),
-        ("scanCode", wintypes.DWORD),
-        ("flags", wintypes.DWORD),
-        ("time", wintypes.DWORD),
-        ("dwExtraInfo", ctypes.c_size_t),  # ULONG_PTR
-    ]
-
-
-class _MSLLHOOKSTRUCT(ctypes.Structure):
-    _fields_ = [
-        ("pt", wintypes.POINT),
-        ("mouseData", wintypes.DWORD),
-        ("flags", wintypes.DWORD),
-        ("time", wintypes.DWORD),
-        ("dwExtraInfo", ctypes.c_size_t),
-    ]
-
-
-_LowLevelHookProc = ctypes.WINFUNCTYPE(
-    ctypes.c_ssize_t, ctypes.c_int, ctypes.c_size_t, ctypes.c_ssize_t
-)
-
-user32.SetWindowsHookExW.argtypes = [ctypes.c_int, _LowLevelHookProc,
-                                     wintypes.HINSTANCE, wintypes.DWORD]
-user32.SetWindowsHookExW.restype = ctypes.c_void_p
-user32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
-user32.UnhookWindowsHookEx.restype = wintypes.BOOL
-user32.CallNextHookEx.argtypes = [ctypes.c_void_p, ctypes.c_int,
-                                  wintypes.WPARAM, wintypes.LPARAM]
-user32.CallNextHookEx.restype = ctypes.c_ssize_t
-kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
-kernel32.GetModuleHandleW.restype = wintypes.HMODULE
-kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-kernel32.OpenProcess.restype = ctypes.c_void_p
-kernel32.SetPriorityClass.argtypes = [ctypes.c_void_p, wintypes.DWORD]
-kernel32.SetPriorityClass.restype = wintypes.BOOL
-kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-kernel32.CloseHandle.restype = wintypes.BOOL
-kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
-kernel32.CreateMutexW.restype = ctypes.c_void_p
-kernel32.GetLastError.argtypes = []
-kernel32.GetLastError.restype = wintypes.DWORD
-
-
-class GlobalHotkeyHook:
-    """低层键盘钩子：Airflow 热键与纯净 Mac 控制模式（内部追踪修饰键状态）。"""
-
-    def __init__(self, target_hwnd: int, dialog_check=None, settings_callback=None,
-                 uxplay_pid_fn=None, restart_callback=None, present_callback=None,
-                 lan_callback=None, toggle_capture_callback=None,
-                 release_capture_callback=None, capture_active_fn=None,
-                 key_forward_callback=None, toggle_vk_fn=None):
-        self._target_hwnd = target_hwnd
-        self._dialog_check = dialog_check or (lambda: False)
-        self._settings_callback = settings_callback
-        self._uxplay_pid_fn = uxplay_pid_fn or (lambda: 0)
-        self._restart_callback = restart_callback
-        self._present_callback = present_callback
-        self._lan_callback = lan_callback
-        self._toggle_capture_callback = toggle_capture_callback
-        self._release_capture_callback = release_capture_callback
-        self._capture_active_fn = capture_active_fn or (lambda: False)
-        self._key_forward_callback = key_forward_callback
-        self._toggle_vk_fn = toggle_vk_fn or (lambda: VK_F4)
-        self._held_vks: set[int] = set()
-        self._toggle_is_down = False
-        self._swallow_toggle_up = False
-        self._handle = None
-        self._proc = _LowLevelHookProc(self._callback)
-
-    def _is_foreground_ours(self) -> bool:
-        """仅当前台窗口是本程序或其 uxplay 子进程时才处理热键，
-        避免劫持其它应用里的 ESC / Q / F1 按键。"""
-        fg = user32.GetForegroundWindow()
-        if not fg:
-            return False
-        if fg == self._target_hwnd:
-            return True
-        wpid = wintypes.DWORD()
-        user32.GetWindowThreadProcessId(fg, ctypes.byref(wpid))
-        return wpid.value == self._uxplay_pid_fn()
-
-    def _held_mods(self) -> list[str]:
-        """完全从内部 _held_vks 集合计算当前修饰键，避免被吞键后 GetAsyncKeyState 失真。"""
-        mods: list[str] = []
-        if self._held_vks & {VK_SHIFT, VK_LSHIFT, VK_RSHIFT}:
-            mods.append("shift")
-        if self._held_vks & {VK_CONTROL, VK_LCONTROL, VK_RCONTROL}:
-            mods.append("ctrl")
-        if self._held_vks & {VK_MENU, VK_LMENU, VK_RMENU}:
-            mods.append("alt")
-        if self._held_vks & {VK_LWIN, VK_RWIN}:
-            mods.append("cmd")
-        return mods
-
-    def release_all_held(self) -> None:
-        """退出 Mac 代理模式时向 Mac 补发所有已按下键位的 KeyUp，防止卡键。"""
-        if not self._held_vks:
-            return
-        vks = list(self._held_vks)
-        self._held_vks.clear()
-        if self._key_forward_callback:
-            for vk in vks:
-                self._key_forward_callback(vk, False, [])
-
-    @staticmethod
-    def _has_other_modifier(ignore_vk: int = 0) -> bool:
-        """检查是否有除 ignore_vk 外的修饰键按下。"""
-        return any(
-            vk != ignore_vk and (user32.GetAsyncKeyState(vk) & 0x8000)
-            for vk in (VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN)
-        )
-
-    def _callback(self, n_code, w_param, l_param):
-        if n_code == 0 and w_param in (WM_KEYDOWN, WM_SYSKEYDOWN, WM_KEYUP, WM_SYSKEYUP):
-            if self._dialog_check():
-                return user32.CallNextHookEx(self._handle, n_code, w_param, l_param)
-            info = ctypes.cast(l_param, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
-            vk = int(info.vkCode)
-            is_down = w_param in (WM_KEYDOWN, WM_SYSKEYDOWN)
-            toggle_vk = int(self._toggle_vk_fn())
-
-            if not is_down and vk == toggle_vk and self._swallow_toggle_up:
-                self._toggle_is_down = False
-                self._swallow_toggle_up = False
-                return 1
-
-            if self._is_foreground_ours():
-                # 专属切换键（默认 F4）：唯一退出/切换 Mac 代理模式的按键
-                if vk == toggle_vk and self._toggle_capture_callback:
-                    if is_down:
-                        if self._toggle_is_down:
-                            return 1
-                        if self._capture_active_fn() or not self._has_other_modifier(toggle_vk):
-                            self._toggle_is_down = True
-                            self._swallow_toggle_up = True
-                            self._toggle_capture_callback()
-                            return 1
-                    else:
-                        self._toggle_is_down = False
-
-                # 方案 A 纯净模式：除切换键外，全部键位（含 Ctrl/Tab/Alt/Win）完整交给 Mac
-                if self._capture_active_fn():
-                    if is_down:
-                        self._held_vks.add(vk)
-                    else:
-                        self._held_vks.discard(vk)
-                    if self._key_forward_callback:
-                        self._key_forward_callback(vk, is_down, self._held_mods())
-                    return 1
-
-                if is_down and not self._has_other_modifier():
-                    if vk == VK_F1 and self._settings_callback:
-                        self._settings_callback()
-                        return 1
-                    if vk == VK_F5 and self._restart_callback:
-                        self._restart_callback()
-                        return 1
-                    if vk == VK_F2 and self._present_callback:
-                        self._present_callback()
-                        return 1
-                    if vk == VK_F3 and self._lan_callback:
-                        self._lan_callback()
-                        return 1
-                    if vk in (VK_ESCAPE, VK_Q):
-                        user32.PostMessageW(self._target_hwnd, WM_CLOSE, 0, 0)
-                        return 1
-        return user32.CallNextHookEx(self._handle, n_code, w_param, l_param)
-
-    def install(self) -> bool:
-        if self._handle:
-            return True
-        self._handle = user32.SetWindowsHookExW(
-            WH_KEYBOARD_LL, self._proc, kernel32.GetModuleHandleW(None), 0
-        )
-        ok = bool(self._handle)
-        log(f"global hotkey hook installed: {ok}")
-        return ok
-
-    def uninstall(self) -> None:
-        if self._handle:
-            user32.UnhookWindowsHookEx(self._handle)
-            self._handle = None
-
-
-class GlobalMouseHook:
-    """低层鼠标钩子：方案 A 相对位移锁定转发 + 点击画面自动接管。"""
-
-    def __init__(self, target_hwnd: int, dialog_check, capture_active_fn,
-                 uxplay_pid_fn, video_rect_fn, link_server: AirflowLinkServer,
-                 anchor_fn, click_capture_fn, enter_capture_callback,
-                 mouse_speed_fn=None, natural_scroll_fn=None):
-        self._target_hwnd = target_hwnd
-        self._dialog_check = dialog_check
-        self._capture_active_fn = capture_active_fn
-        self._uxplay_pid_fn = uxplay_pid_fn
-        self._video_rect_fn = video_rect_fn
-        self._link = link_server
-        self._anchor_fn = anchor_fn
-        self._click_capture_fn = click_capture_fn
-        self._enter_capture_callback = enter_capture_callback
-        self._mouse_speed_fn = mouse_speed_fn or (lambda: 1.0)
-        self._natural_scroll_fn = natural_scroll_fn or (lambda: True)
-        self._handle = None
-        self._proc = _LowLevelHookProc(self._callback)
-
-    def _is_foreground_ours(self) -> bool:
-        fg = user32.GetForegroundWindow()
-        if not fg:
-            return False
-        if fg == self._target_hwnd:
-            return True
-        wpid = wintypes.DWORD()
-        user32.GetWindowThreadProcessId(fg, ctypes.byref(wpid))
-        return wpid.value == self._uxplay_pid_fn()
-
-    def _callback(self, n_code, w_param, l_param):
-        if n_code == 0 and not self._dialog_check() and self._is_foreground_ours():
-            info = ctypes.cast(l_param, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
-            if (info.flags & 0x01) == 0:  # 忽略注入事件
-                if self._capture_active_fn():
-                    if w_param == WM_MOUSEMOVE:
-                        ax, ay = self._anchor_fn()
-                        dx = info.pt.x - ax
-                        dy = info.pt.y - ay
-                        if dx or dy:
-                            speed = float(self._mouse_speed_fn())
-                            self._link.send_mouse_delta(dx * speed, dy * speed)
-                        return 1  # 锁定 PC 光标在锚点，绝不撞屏幕边缘
-                    if w_param in (WM_LBUTTONDOWN, WM_LBUTTONUP):
-                        self._link.send_mouse_button_rel("left", w_param == WM_LBUTTONDOWN)
-                        return 1
-                    if w_param in (WM_RBUTTONDOWN, WM_RBUTTONUP):
-                        self._link.send_mouse_button_rel("right", w_param == WM_RBUTTONDOWN)
-                        return 1
-                    if w_param in (WM_MBUTTONDOWN, WM_MBUTTONUP):
-                        self._link.send_mouse_button_rel("middle", w_param == WM_MBUTTONDOWN)
-                        return 1
-                    if w_param == WM_MOUSEWHEEL:
-                        delta = ctypes.c_short((info.mouseData >> 16) & 0xFFFF).value
-                        sign = 1 if self._natural_scroll_fn() else -1
-                        self._link.send_mouse_scroll(0, sign * int(delta / 3))
-                        return 1
-                    if w_param == WM_MOUSEHWHEEL:
-                        delta = ctypes.c_short((info.mouseData >> 16) & 0xFFFF).value
-                        sign = 1 if self._natural_scroll_fn() else -1
-                        self._link.send_mouse_scroll(sign * int(delta / 3), 0)
-                        return 1
-                elif w_param == WM_LBUTTONDOWN and self._click_capture_fn():
-                    origin = wintypes.POINT(0, 0)
-                    user32.ClientToScreen(self._target_hwnd, ctypes.byref(origin))
-                    cx = info.pt.x - origin.x
-                    cy = info.pt.y - origin.y
-                    vx, vy, vw, vh = self._video_rect_fn()
-                    if normalize_point(cx, cy, vx, vy, vw, vh) is not None:
-                        self._enter_capture_callback()
-                        return 1
-        return user32.CallNextHookEx(self._handle, n_code, w_param, l_param)
-
-    def install(self) -> bool:
-        if self._handle:
-            return True
-        self._handle = user32.SetWindowsHookExW(
-            WH_MOUSE_LL, self._proc, kernel32.GetModuleHandleW(None), 0
-        )
-        ok = bool(self._handle)
-        log(f"global mouse hook installed: {ok}")
-        return ok
-
-    def uninstall(self) -> None:
-        if self._handle:
-            user32.UnhookWindowsHookEx(self._handle)
-            self._handle = None
-
-
-def _parse_fps_plist(xml_text: str) -> dict | None:
-    """解析 uxplay -FPSdata 输出的 Apple XML plist 遥测块。"""
-    if not xml_text or "<plist" not in xml_text:
-        return None
-    try:
-        data = plistlib.loads(xml_text.encode("utf-8", errors="ignore"))
-    except Exception:  # noqa: BLE001
-        return None
-    if not isinstance(data, dict):
-        return None
-    tx_bps = float(data.get("txUsageAvg", 0) or 0) * 8.0
-    cap_bps = float(data.get("txCapacityAvg", 0) or 0) * 8.0
-    return {
-        "encoder_fps": float(data.get("encoderCurrentFPS", 0) or 0),
-        "sent_fps": float(data.get("sentFramesAvg", 0) or 0),
-        "submit_fps": float(data.get("submitSurfaceFPS", 0) or 0),
-        "rtt_ms": int(round(float(data.get("rttAvg", 0) or 0))),
-        "loss": float(data.get("lossAvg", 0) or 0),
-        "tx_mbps": tx_bps / 1_000_000.0,
-        "cap_mbps": cap_bps / 1_000_000.0,
-    }
-
-
-def _classify_uxplay_event(data: str) -> dict:
-    """解析 uxplay 日志输出片段，提取设备信息、连接/断开、mDNS 错误与帧率遥测。"""
-    evt: dict = {
-        "mac": "",
-        "ip": "",
-        "model": "",
-        "connected": False,
-        "disconnected": False,
-        "dnssd_failed": False,
-        "fps": None,
-        "is_fps_only": False,
-    }
-    if not data:
-        return evt
-    mo_mac = re.search(r"deviceID\s*=\s*([0-9A-Fa-f:]{17})", data)
-    if mo_mac:
-        evt["mac"] = mo_mac.group(1).upper()
-    mo_ip = re.search(r"Remote:\s*([0-9a-fA-F:.]+)", data)
-    if mo_ip:
-        evt["ip"] = mo_ip.group(1)
-    if "connection request from" in data:
-        evt["connected"] = True
-        mo = re.search(r"connection request from .*?\(([^)]+)\)", data)
-        if mo:
-            evt["model"] = mo.group(1)
-    if "Begin streaming" in data:
-        evt["connected"] = True
-    if ("dnssd_register_raop failed" in data
-            or "dnssd_register_airplay failed" in data):
-        evt["dnssd_failed"] = True
-    if ("Connection closed" in data
-            or "raop_rtp_mirror->running is no longer true" in data
-            or "Output window was closed" in data
-            or "raop_rtp_mirror stopped" in data):
-        evt["disconnected"] = True
-
-    fps_pat = re.compile(r"(?:\bfps\b\s*[:=]\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*fps\b)", re.I)
-    non_empty = [ln.strip() for ln in data.splitlines() if ln.strip()]
-    fps_lines = 0
-    for ln in non_empty:
-        mo_fps = fps_pat.search(ln)
-        if mo_fps:
-            val_str = mo_fps.group(1) or mo_fps.group(2)
-            try:
-                evt["fps"] = float(val_str)
-                fps_lines += 1
-            except ValueError:
-                pass
-    if (
-        evt["fps"] is not None
-        and non_empty
-        and fps_lines == len(non_empty)
-        and not evt["mac"]
-        and not evt["ip"]
-        and not evt["model"]
-        and not evt["connected"]
-        and not evt["disconnected"]
-        and not evt["dnssd_failed"]
-    ):
-        evt["is_fps_only"] = True
-    return evt
+            res = self._fn()
+        except Exception as exc:  # noqa: BLE001
+            res = exc
+        self.done.emit(res)
 
 
 # ================= 快速选择窗口 =================
@@ -1085,12 +231,7 @@ class QuickChooser(QDialog):
             self._choose("native")
             event.accept()
             return
-        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            # 回车 = 保持当前预设（不改变画面）
-            self.hide()
-            event.accept()
-            return
-        if key == Qt.Key.Key_Escape:
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Escape):
             self.hide()
             event.accept()
             return
@@ -1155,6 +296,7 @@ class ReceiverWindow(QWidget):
         self._hook: GlobalHotkeyHook | None = None
         self._mouse_hook: GlobalMouseHook | None = None
         self._restart_requested = False
+        self._settings_requested = False
         self._connected = False
         self._connected_at: datetime | None = None
         self._client_type = "other"
@@ -1170,6 +312,7 @@ class ReceiverWindow(QWidget):
         self._enter_capture_requested = False
         self._release_capture_requested = False
         self._mac_input_active = False
+        self._capture_entered_at = 0.0
         self._capture_anchor = (0, 0)
         self._link_rtt_ms: float | None = None
         self._last_remote_clip = ""
@@ -1183,6 +326,9 @@ class ReceiverWindow(QWidget):
         self._link.clipboard_received.connect(self._on_remote_clipboard_received)
         self._link.rtt_updated.connect(self._on_link_rtt_updated)
         self._bonjour_ok = True
+        self._mdns_warning = ""
+        self._startup_worker: _StartupWorker | None = None
+        self._bg_workers: set[_FuncWorker] = set()
         self._tray: QSystemTrayIcon | None = None
         self._cursor_hidden = False
         self._last_cursor: tuple[int, int] | None = None
@@ -1223,33 +369,35 @@ class ReceiverWindow(QWidget):
         layout.addWidget(self._lan_label)
         layout.addWidget(self._lan_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
 
-        # 轮询查找并内嵌 uxplay 的视频窗口（SDL 版启动即建窗；
-        # GStreamer 版要等客户端连接后才建窗，所以持续轮询）
         self._embed_timer = QTimer(self)
         self._embed_timer.setInterval(500)
         self._embed_timer.timeout.connect(self._try_embed)
 
-        # 轮询“请求打开设置 / 重启”标志（全局钩子只置标志，不直接操作 Qt）
-        self._settings_requested = False
         self._settings_timer = QTimer(self)
         self._settings_timer.setInterval(200)
         self._settings_timer.timeout.connect(self._check_settings_request)
 
-        # 投屏状态角标
         self._overlay = StatusOverlay()
         self._overlay_timer = QTimer(self)
         self._overlay_timer.setInterval(1000)
         self._overlay_timer.timeout.connect(self._update_overlay)
 
-        # 闲置隐藏鼠标指针
         self._cursor_timer = QTimer(self)
         self._cursor_timer.setInterval(200)
         self._cursor_timer.timeout.connect(self._tick_cursor)
 
+    def _uxplay_pid(self) -> int:
+        if self._proc and self._proc.state() != QProcess.ProcessState.NotRunning:
+            return int(self._proc.processId())
+        return 0
+
     # ---------- 启动 ----------
     def start(self) -> None:
-        _ = self.winId()  # 先确保原生窗口句柄存在（热键、内嵌都要用）
+        _ = self.winId()
+        self._status.setText(f"Airflow {APP_VERSION} 正在启动…\n正在初始化投屏服务与网络环境…")
         self._apply_display_mode()
+        QApplication.processEvents()
+
         if self._screenshot:
             QTimer.singleShot(2000, lambda: self._save_screenshot(self._screenshot))
         if self._smoke_seconds:
@@ -1260,20 +408,121 @@ class ReceiverWindow(QWidget):
         self._setup_tray()
         self._overlay_timer.start()
         self._cursor_timer.start()
-        if not self._no_uxplay:
-            self._ensure_bonjour()
-            self._prepare_runtime()
-        self._ensure_link_server()
-        self._ensure_lan_share()
-        self._update_lan_ui()
         clip = QApplication.clipboard()
         if clip is not None:
             clip.dataChanged.connect(self._on_local_clipboard_changed)
+
         if self._no_uxplay:
+            self._ensure_link_server()
+            self._ensure_lan_share()
+            self._update_lan_ui()
             self._status.setText("测试模式：已跳过 uxplay 启动\n\n按 ESC 或 Q 退出")
             return
+
+        # 后台执行耗时系统检查与 Bonjour 拉起，确保窗口首帧无卡顿反馈
+        self._startup_worker = _StartupWorker(self._settings)
+        self._startup_worker.ready.connect(self._on_startup_ready)
+        self._startup_worker.start()
+
+    def _on_startup_ready(self, info: dict) -> None:
+        if self._startup_worker is not None:
+            self._startup_worker.wait(1000)
+            self._startup_worker.deleteLater()
+            self._startup_worker = None
+        if self._shutting_down:
+            return
+
+        if not info.get("bonjour_installed"):
+            self._ensure_bonjour()
+            self._prepare_runtime()
+        else:
+            self._bonjour_ok = bool(info.get("bonjour_ok", True))
+            ip = str(info.get("ip") or "")
+            if ip:
+                old = self._settings.last_ip
+                if old and is_lan_ipv4(old) and old != ip:
+                    log(f"network: IP 变化 {old} -> {ip}")
+                    self._bonjour_ok = restart_bonjour(log_fn=log)
+                self._settings.last_ip = ip
+                save_settings(self._settings)
+
+        self._ensure_link_server()
+        self._ensure_lan_share()
+        self._update_lan_ui()
         self._launch_uxplay()
         self._start_kvm()
+        QTimer.singleShot(3500, self._schedule_mdns_check)
+
+    def _schedule_mdns_check(self) -> None:
+        if self._shutting_down or self._connected or self._no_uxplay:
+            return
+        name = self._settings.device_name
+        worker = _FuncWorker(lambda: check_airplay_mdns(name, timeout=2.5))
+        self._bg_workers.add(worker)
+
+        def _on_done(ok) -> None:
+            self._bg_workers.discard(worker)
+            worker.wait(1000)
+            worker.deleteLater()
+            if self._shutting_down or self._connected:
+                return
+            if ok is False:
+                log(f"mdns check: AirPlay service '{name}' not visible via dns-sd")
+                self._mdns_warning = "\n⚠ 未检测到 AirPlay 广播（可按 F5 或托盘「刷新 AirPlay 广播」）"
+                self._restore_idle_status()
+            elif ok is True and self._mdns_warning:
+                self._mdns_warning = ""
+                self._restore_idle_status()
+
+        worker.done.connect(_on_done)
+        worker.start()
+
+    def _refresh_bonjour_and_restart(self, reason: str = "tray bonjour refresh") -> None:
+        """异步重启 Bonjour 服务并重启 uxplay 与 mDNS 广播。"""
+        if self._shutting_down:
+            return
+        self._status.show()
+        self._status.setText("正在刷新 Bonjour 广播与 AirPlay 服务…\n如弹出 UAC 请点「是」")
+        worker = _FuncWorker(lambda: restart_bonjour(log_fn=log, process_qt_events=False))
+        self._bg_workers.add(worker)
+
+        def _done(ok) -> None:
+            self._bg_workers.discard(worker)
+            worker.wait(1000)
+            worker.deleteLater()
+            if self._shutting_down:
+                return
+            self._bonjour_ok = bool(ok) if isinstance(ok, bool) else False
+            self._mdns_warning = ""
+            self._link.restart_mdns_advertiser(self._settings.device_name)
+            self.restart_uxplay(reason)
+            QTimer.singleShot(3500, self._schedule_mdns_check)
+
+        worker.done.connect(_done)
+        worker.start()
+
+    def nativeEvent(self, eventType, message):
+        """监听系统休眠唤醒事件，醒来后自动校验/刷新 AirPlay 与 Mac 伴侣广播。"""
+        try:
+            if message is not None and bytes(eventType) == b"windows_generic_MSG":
+                addr = int(message)
+                if addr:
+                    msg = wintypes.MSG.from_address(addr)
+                    if msg.message == WM_POWERBROADCAST and msg.wParam in (
+                        PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC
+                    ):
+                        log("power: system resumed from sleep, scheduling mDNS check")
+                        QTimer.singleShot(3000, self._on_system_resume)
+        except Exception:  # noqa: BLE001
+            pass
+        return False, 0
+
+    def _on_system_resume(self) -> None:
+        if self._shutting_down or self._no_uxplay:
+            return
+        self._link.restart_mdns_advertiser(self._settings.device_name)
+        if not self._connected:
+            self._schedule_mdns_check()
 
     def _target_screen(self):
         """按设置返回全屏使用的显示器（越界时回退主显示器）。"""
@@ -1310,7 +559,7 @@ class ReceiverWindow(QWidget):
     def _current_args(self) -> list[str]:
         raw = os.environ.get("UXPLAY_ARGS")
         if raw:
-            return shlex.split(raw)  # 完全自定义（调试用）
+            return shlex.split(raw)
         return self._settings.uxplay_args()
 
     @staticmethod
@@ -1320,34 +569,32 @@ class ReceiverWindow(QWidget):
             pid = int(proc.processId())
             if not pid:
                 return
-            handle = kernel32.OpenProcess(0x0200, False, pid)  # PROCESS_SET_INFORMATION
+            handle = kernel32.OpenProcess(0x0200, False, pid)
             if not handle:
                 return
             try:
-                kernel32.SetPriorityClass(handle, 0x00000080)  # HIGH_PRIORITY_CLASS
+                kernel32.SetPriorityClass(handle, 0x00000080)
             finally:
                 kernel32.CloseHandle(handle)
             log("uxplay: 已提升进程优先级")
         except OSError:
             pass
 
-    # ---------- Bonjour / 键盘共享 ----------
     def _prepare_runtime(self) -> None:
         """启动前加固：固定运行目录、防火墙放行、Bonjour 守护、IP 变化检测。"""
-        kill_orphan_uxplay()  # 先清掉上次崩溃残留的 uxplay，避免文件被占用/窗口乱弹
-        exe = ensure_uxplay_runtime()
+        kill_orphan_uxplay(log_fn=log)
+        exe = ensure_uxplay_runtime(APP_VERSION, log_fn=log)
         if exe is not None:
-            ensure_firewall_rule(exe)
-        self._bonjour_ok = ensure_bonjour_running()
+            ensure_firewall_rule(exe, log_fn=log)
+        if getattr(sys, "frozen", False) and self._settings.link_enabled:
+            ensure_link_firewall_rule(Path(sys.executable).resolve(), log_fn=log)
+        self._bonjour_ok = ensure_bonjour_running(log_fn=log)
         ip = local_ip(refresh=True)
         if ip:
             old = self._settings.last_ip
             if old and is_lan_ipv4(old) and old != ip:
                 log(f"network: IP 变化 {old} -> {ip}")
-                self._bonjour_ok = restart_bonjour()
-                self._status.setText(
-                    f"本机 IP 已变化：{old} → {ip}\n\n"
-                    f"Mac 如果搜不到本机，请按 F5 重启投屏服务")
+                self._bonjour_ok = restart_bonjour(log_fn=log)
             self._settings.last_ip = ip
             save_settings(self._settings)
 
@@ -1363,7 +610,7 @@ class ReceiverWindow(QWidget):
             "如弹出「用户账户控制」，请点击「是」。\n"
             "安装完成后会自动继续，无需操作。")
         QApplication.processEvents()
-        self._bonjour_ok = install_bonjour()
+        self._bonjour_ok = install_bonjour(log_fn=log)
         log(f"bonjour: auto-install ok={self._bonjour_ok}")
 
     def _ensure_lan_share(self) -> None:
@@ -1388,10 +635,15 @@ class ReceiverWindow(QWidget):
                 log("airflow link stopped")
             return
         if not self._link.running:
-            ok, msg = self._link.start(self._settings.link_port, self._settings.link_token)
+            ok, msg = self._link.start(
+                self._settings.link_port,
+                self._settings.link_token,
+                device_name=self._settings.device_name,
+                advertise_mdns=True,
+            )
             log(f"airflow link: {msg if ok else 'failed: ' + msg}")
             if ok and getattr(sys, "frozen", False):
-                ensure_link_firewall_rule(Path(sys.executable).resolve())
+                ensure_link_firewall_rule(Path(sys.executable).resolve(), log_fn=log)
 
     def _link_status_text(self) -> str:
         key = self._settings.link_toggle_key
@@ -1400,7 +652,7 @@ class ReceiverWindow(QWidget):
         if self._link.is_connected:
             rtt = f" · {self._link_rtt_ms:.1f}ms" if self._link_rtt_ms is not None else ""
             return f"已连接 {self._link.peer_label}{rtt}（按 {key} 接管/释放键鼠）"
-        return f"伴侣端口：{self._settings.link_port} · 等待 Mac 伴侣连接（连接后按 {key} 接管键鼠）"
+        return f"伴侣端口：{self._settings.link_port} · 配对口令 {self._settings.link_token} · 等待 Mac 伴侣连接"
 
     def _on_link_connected_changed(self, connected: bool, peer: str) -> None:
         log(f"airflow link: connected={connected} peer={peer}")
@@ -1440,15 +692,26 @@ class ReceiverWindow(QWidget):
     def _set_mac_capture(self, active: bool, reason: str = "") -> None:
         if active and not self._link.is_connected:
             active = False
+        if active and self._settings.link_require_stream and not self._connected:
+            log("mac capture blocked: stream not connected")
+            self._show_overlay_toast(
+                f"当前未在投屏 · 请先隔空播放连接画面后再按 {self._settings.link_toggle_key} 接管",
+                4.0,
+            )
+            return
         if self._mac_input_active == active:
             return
         self._mac_input_active = active
         log(f"mac capture: {active} ({reason or 'toggle'})")
         if active:
+            self._capture_entered_at = time.monotonic()
+            hwnd = int(self.winId())
+            if hwnd:
+                user32.SetForegroundWindow(hwnd)
             rect = wintypes.RECT()
-            user32.GetClientRect(int(self.winId()), ctypes.byref(rect))
+            user32.GetClientRect(hwnd, ctypes.byref(rect))
             pt = wintypes.POINT(max(1, rect.right // 2), max(1, rect.bottom // 2))
-            user32.ClientToScreen(int(self.winId()), ctypes.byref(pt))
+            user32.ClientToScreen(hwnd, ctypes.byref(pt))
             self._capture_anchor = (pt.x, pt.y)
             user32.SetCursorPos(pt.x, pt.y)
             _CURSOR_HIDER.hide()
@@ -1470,7 +733,7 @@ class ReceiverWindow(QWidget):
 
     def _toggle_mac_capture(self) -> None:
         log(f"toggle capture ({self._settings.link_toggle_key}): "
-            f"connected={self._link.is_connected} active={self._mac_input_active}")
+            f"connected={self._link.is_connected} stream={self._connected} active={self._mac_input_active}")
         if not self._link.is_connected:
             self._show_overlay_toast(
                 "Mac 伴侣未连接 · 请检查 Mac 顶部 Airflow 图标及「本地网络」权限",
@@ -1478,9 +741,16 @@ class ReceiverWindow(QWidget):
             )
             if not self._connected:
                 self._status.setText(
-                    "Mac 伴侣尚未连接\n"
-                    "请在 Mac 上运行 Airflow Companion（设置 → Mac 控制 可复制安装命令）")
+                    f"Mac 伴侣尚未连接\n"
+                    f"配对口令：{self._settings.link_token}（在 设置 → Mac 控制 打开伴侣配对或下载 .dmg）")
                 QTimer.singleShot(4000, self._restore_idle_status)
+            return
+        if not self._mac_input_active and self._settings.link_require_stream and not self._connected:
+            log("mac capture blocked: stream not connected")
+            self._show_overlay_toast(
+                f"当前未在投屏 · 请先在 Mac 隔空播放连接画面后再按 {self._settings.link_toggle_key} 接管",
+                4.0,
+            )
             return
         self._set_mac_capture(not self._mac_input_active, "toggle")
 
@@ -1491,13 +761,8 @@ class ReceiverWindow(QWidget):
             rect.right, rect.bottom, self._active_present, self._stream_size
         )
 
-    def _lan_hint(self) -> str:
-        if self._lan.running:
-            return f"\nMac 客户端下载：{self._lan.url()}"
-        return ""
-
     def _start_kvm(self) -> None:
-        """按设置启动 Deskflow（键盘共享）。"""
+        """按设置启动 Deskflow（键盘共享，旧版兼容）。"""
         if not self._settings.kvm_enabled:
             return
         if (self._kvm_proc is not None
@@ -1562,30 +827,24 @@ class ReceiverWindow(QWidget):
         if self._chooser is not None:
             self._chooser.hide()
 
-        warn = "" if self._bonjour_ok else "\n⚠ Apple Bonjour 未就绪，iPad 可能搜不到本机"
-        self._status.setText(
-            f"等待 iPad 投屏连接…{warn}\n设备名：{self._settings.device_name}\n"
-            f"版本：{APP_VERSION}\n\n"
-            f"按 F1 设置 · {self._settings.link_toggle_key} 控 Mac · F5 重启投屏 · 按 ESC 或 Q 退出"
-        )
+        self._restore_idle_status()
         self._update_lan_ui()
         if self._settings.standalone:
-            # uxplay 使用自带全屏窗口，本窗口隐藏，只负责生命周期与全局热键
             QTimer.singleShot(1200, self.hide)
         else:
             self._embed_timer.start()
 
     def _stop_uxplay(self) -> None:
-        """终止 uxplay：先发 WM_CLOSE 优雅退出，超时再强杀。"""
+        """终止 uxplay：先发 WM_CLOSE / terminate 优雅退出，超时再强杀。"""
         proc = self._proc
         if proc and proc.state() != QProcess.ProcessState.NotRunning:
             pid = int(proc.processId())
             if pid:
                 for hwnd in find_windows_of_pid(pid):
                     user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
-                # 内嵌后视频窗不再是顶层窗口，EnumWindows 找不到，需单独发
                 if self._child_hwnd and user32.IsWindow(self._child_hwnd):
                     user32.PostMessageW(self._child_hwnd, WM_CLOSE, 0, 0)
+            proc.terminate()
             if not proc.waitForFinished(1200):
                 log("uxplay did not exit gracefully, force killing")
                 proc.kill()
@@ -1601,6 +860,7 @@ class ReceiverWindow(QWidget):
             self._status.show()
             self._status.setText("正在应用设置…\n正在重启投屏服务…")
             self._stop_uxplay()
+            self._link.restart_mdns_advertiser(self._settings.device_name)
             self._launch_uxplay()
         finally:
             self._restarting = False
@@ -1661,7 +921,9 @@ class ReceiverWindow(QWidget):
                     import netopt
                     msg = netopt.set_ipv6_enabled(not new.force_ipv4)
                     log(f"ipv6 setting: {msg}")
-                if old.link_enabled != new.link_enabled or old.link_port != new.link_port:
+                if (old.link_enabled != new.link_enabled
+                        or old.link_port != new.link_port
+                        or old.device_name != new.device_name):
                     self._link.stop()
                     self._ensure_link_server()
                 if (old.lan_share != new.lan_share or old.kvm_enabled != new.kvm_enabled
@@ -1690,7 +952,6 @@ class ReceiverWindow(QWidget):
         return "fullscreen"
 
     def _on_client_connected(self, model: str) -> None:
-        """根据 uxplay 输出的客户端型号（如 iPad15,4 / MacBookPro18,1）判定类型。"""
         m = model.lower()
         if m.startswith("mac"):
             self._client_type = "mac"
@@ -1699,8 +960,7 @@ class ReceiverWindow(QWidget):
         else:
             self._client_type = "other"
         self._active_present = self._present_mode_for(self._client_type)
-        log(f"client type: {self._client_type} ({model}) "
-            f"present={self._active_present}")
+        log(f"client type: {self._client_type} ({model}) present={self._active_present}")
         self._apply_video_layout()
         if self._settings.ask_on_connect:
             self._show_chooser(model)
@@ -1745,18 +1005,9 @@ class ReceiverWindow(QWidget):
     @staticmethod
     def _compute_video_rect(cw: int, ch: int, mode: str,
                             stream: tuple[int, int] | None) -> tuple[int, int, int, int]:
-        """计算内嵌视频窗口的 (x, y, w, h)。
-
-        fullscreen：铺满客户区（拉伸）；
-        fit：保持来流宽高比，缩放到刚好铺满（可放大，完整显示，可能留黑边）；
-        native：按来流分辨率 1:1 居中，超出时等比缩小，不放大。
-        """
         if mode in ("fit", "native") and stream and stream[0] > 1 and stream[1] > 1:
             sw, sh = stream
-            if mode == "fit":
-                scale = min(cw / sw, ch / sh)  # 允许放大，始终完整显示
-            else:
-                scale = min(cw / sw, ch / sh, 1.0)  # 1:1，不放大
+            scale = min(cw / sw, ch / sh) if mode == "fit" else min(cw / sw, ch / sh, 1.0)
             w = max(1, int(sw * scale))
             h = max(1, int(sh * scale))
             return (cw - w) // 2, (ch - h) // 2, w, h
@@ -1774,14 +1025,11 @@ class ReceiverWindow(QWidget):
 
     # ---------- 窗口内嵌 ----------
     def _pick_embed_target(self, hwnds: list[int]) -> int | None:
-        """优先选 SDL 视频窗；其次排除 Qt/托盘相关窗口后取第一个。"""
         for h in hwnds:
-            cls = get_window_class(h)
-            if cls == "SDL_app":
+            if get_window_class(h) == "SDL_app":
                 return h
         for h in hwnds:
-            cls = get_window_class(h)
-            if cls.lower().startswith(("qt", "uxplay-windows", "gdk")):
+            if get_window_class(h).lower().startswith(("qt", "uxplay-windows", "gdk")):
                 continue
             return h
         return None
@@ -1798,9 +1046,8 @@ class ReceiverWindow(QWidget):
             return
         target = self._pick_embed_target(find_windows_of_pid(pid))
         if not target:
-            return  # 窗口还没出现，继续轮询
+            return
         if target != self._child_hwnd:
-            # 重挂载前记录来流分辨率（使用客户区尺寸，避免把窗口边框算进去）
             rect = wintypes.RECT()
             if user32.GetClientRect(target, ctypes.byref(rect)):
                 w, h = rect.right, rect.bottom
@@ -1885,7 +1132,6 @@ class ReceiverWindow(QWidget):
 
     # ---------- uxplay 进程回调 ----------
     def _on_client_disconnected(self) -> None:
-        """客户端停止投屏或视频窗口关闭时，回收状态并回到等待页。"""
         if not self._connected and not self._child_hwnd:
             return
         log("client disconnected")
@@ -1906,7 +1152,6 @@ class ReceiverWindow(QWidget):
         self._update_overlay()
 
     def _consume_plist_telemetry(self, data: str) -> str:
-        """从 uxplay 输出中剥离并解析 Apple XML plist 遥测块，返回剩余普通日志文本。"""
         remaining: list[str] = []
         for raw_line in data.splitlines():
             stripped = raw_line.strip()
@@ -1988,6 +1233,7 @@ class ReceiverWindow(QWidget):
         if not self._connected and evt["connected"]:
             self._connected = True
             self._connected_at = datetime.now()
+            self._mdns_warning = ""
             log("client connected")
             if self._settings.connect_sound:
                 self._play_connect_sound()
@@ -1997,7 +1243,7 @@ class ReceiverWindow(QWidget):
     def _on_uxplay_error(self, error, proc) -> None:
         log(f"uxplay error: {error}")
         if self._shutting_down or proc is not self._proc:
-            return  # 退出/重启期间的旧进程事件，忽略
+            return
         if error == QProcess.ProcessError.FailedToStart:
             self._status.setText(
                 "uxplay 启动失败\n请确认 uxplay.exe 及其依赖（如 Bonjour）已就绪\n\n"
@@ -2006,21 +1252,16 @@ class ReceiverWindow(QWidget):
 
     def _on_uxplay_finished(self, exit_code: int, exit_status, proc) -> None:
         log(f"uxplay exited: code={exit_code} status={exit_status}")
-        if self._shutting_down or self._restarting:
-            return  # 退出中 / 重启期间旧进程退出，忽略
-        if proc is not self._proc:
-            return  # 非当前进程的退出事件（旧进程），忽略
+        if self._shutting_down or self._restarting or proc is not self._proc:
+            return
         self._proc = None
         self._child_hwnd = 0
         self._status.show()
-        hint = ""
-        if exit_code != 0:
-            hint = "\n可检查设置面板中的参数，或查看日志定位原因"
+        hint = "\n可检查设置面板中的参数，或查看日志定位原因" if exit_code != 0 else ""
         self._status.setText(
             f"uxplay 已退出（代码 {exit_code}）{hint}\n\n"
             f"按 F1 修改设置后重新应用，或按 ESC / Q 退出"
         )
-        # 不自动退出：保留程序供用户调整设置后重启服务
 
     # ---------- 截图（调试） ----------
     def _save_screenshot(self, path: str) -> None:
@@ -2057,6 +1298,9 @@ class ReceiverWindow(QWidget):
             menu.addAction("显示主窗口", self._show_from_tray)
             menu.addAction("设置 (F1)", self.open_settings)
             menu.addAction("重启投屏服务 (F5)", lambda: self.restart_uxplay("tray"))
+            menu.addAction("刷新 AirPlay 广播（重启 Bonjour）",
+                           lambda: self._refresh_bonjour_and_restart("tray bonjour refresh"))
+            menu.addSeparator()
             menu.addAction("显示方式：全屏拉伸", lambda: self.set_present("fullscreen"))
             menu.addAction("显示方式：等比缩放", lambda: self.set_present("fit"))
             menu.addAction("显示方式：1:1 扩展", lambda: self.set_present("native"))
@@ -2078,8 +1322,7 @@ class ReceiverWindow(QWidget):
         if enabled and self._lan.running and not self._shutting_down:
             url = self._lan.url()
             self._lan_label.setText(
-                f"Mac 伴侣 / 客户端：{url}\n"
-                f"在 Mac 终端运行：curl -fsSL {url.rstrip('/')}/companion.sh | bash")
+                f"Mac 伴侣下载页：{url} · 6 位配对码：{self._settings.link_token}")
             self._lan_label.show()
             self._lan_btn.show()
         else:
@@ -2090,8 +1333,11 @@ class ReceiverWindow(QWidget):
         if self._shutting_down:
             return
         warn = "" if self._bonjour_ok else "\n⚠ Apple Bonjour 未就绪"
+        if self._mdns_warning:
+            warn += self._mdns_warning
+        token_hint = f" · 配对码：{self._settings.link_token}" if self._settings.link_enabled else ""
         self._status.setText(
-            f"等待 iPad 投屏连接…{warn}\n设备名：{self._settings.device_name}\n"
+            f"等待 iPad 投屏连接…{warn}\n设备名：{self._settings.device_name}{token_hint}\n"
             f"版本：{APP_VERSION}\n\n"
             f"按 F1 设置 · {self._settings.link_toggle_key} 控 Mac · F5 重启投屏 · 按 ESC 或 Q 退出")
 
@@ -2106,7 +1352,7 @@ class ReceiverWindow(QWidget):
         log(f"lan share: copied {url}")
         self._status.setText(
             f"已复制下载链接\n\n{url}\n\n"
-            f"在 Mac 的浏览器地址栏输入这个网址即可下载")
+            f"在 Mac 的浏览器地址栏输入这个网址即可一键下载 .dmg")
         QTimer.singleShot(6000, self._restore_idle_status)
 
     def _show_from_tray(self) -> None:
@@ -2164,20 +1410,21 @@ class ReceiverWindow(QWidget):
             self._overlay.show()
 
     def _sync_topmost(self) -> None:
-        """前台是本程序时保持置顶；切到别的应用时主动取消置顶并释放 Mac 键鼠接管。"""
+        """前台是本程序（含内嵌 uxplay 窗）时保持置顶；切到别的应用时释放置顶与 Mac 接管。"""
         if not self.isVisible():
             return
         hwnd = int(self.winId())
         if not hwnd:
             return
         fg = user32.GetForegroundWindow()
-        ours = (fg == hwnd)
+        ours = is_window_owned_by_us(fg, hwnd, self._uxplay_pid())
         if not ours and self._mac_input_active:
-            self._set_mac_capture(False, "window unfocused")
+            if time.monotonic() - self._capture_entered_at >= 0.35:
+                self._set_mac_capture(False, "window unfocused")
         if not self._settings.always_on_top:
             return
         if not ours and self._dialog_open:
-            return  # 设置窗口打开时不要动
+            return
         try:
             if hasattr(user32, "GetWindowLongPtrW"):
                 ex = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
@@ -2198,11 +1445,13 @@ class ReceiverWindow(QWidget):
     def _tick_cursor(self) -> None:
         """全屏 + 前台是本程序时，闲置 2 秒自动隐藏鼠标指针。"""
         self._sync_topmost()
+        hwnd = int(self.winId())
+        ours = is_window_owned_by_us(user32.GetForegroundWindow(), hwnd, self._uxplay_pid())
         active = (self._settings.hide_cursor
                   and not self._mac_input_active
                   and self._settings.display_mode == "fullscreen"
                   and self.isVisible()
-                  and user32.GetForegroundWindow() == int(self.winId()))
+                  and ours)
         if not active:
             if self._cursor_hidden:
                 user32.SetCursor(_ARROW_CURSOR)
@@ -2233,7 +1482,6 @@ class ReceiverWindow(QWidget):
 
     # ---------- 安全退出 ----------
     def shutdown(self, reason: str = "") -> None:
-        """终止 uxplay 并退出程序（幂等，可被多次调用）。"""
         if self._shutting_down:
             return
         self._shutting_down = True
@@ -2242,6 +1490,12 @@ class ReceiverWindow(QWidget):
         self._settings_timer.stop()
         self._overlay_timer.stop()
         self._cursor_timer.stop()
+        if self._startup_worker is not None and self._startup_worker.isRunning():
+            self._startup_worker.wait(1500)
+        for w in list(self._bg_workers):
+            if w.isRunning():
+                w.wait(1000)
+        self._bg_workers.clear()
         if self._cursor_hidden:
             user32.SetCursor(_ARROW_CURSOR)
             self._cursor_hidden = False
@@ -2260,7 +1514,7 @@ class ReceiverWindow(QWidget):
         self._link.stop()
         self._lan.stop()
         self._stop_uxplay()
-        set_prevent_sleep(False)  # 释放熄屏/休眠抑制
+        set_prevent_sleep(False)
         log("shutdown complete")
         app = QApplication.instance()
         if app:
@@ -2275,7 +1529,7 @@ def main() -> int:
         return 0
     settings = load_settings()
     if "--standalone" in sys.argv:
-        settings.standalone = True  # 仅本次运行生效
+        settings.standalone = True
     no_uxplay = "--no-uxplay" in sys.argv
     smoke_seconds: int | None = None
     if "--smoke" in sys.argv:
@@ -2289,14 +1543,13 @@ def main() -> int:
             screenshot = sys.argv[sys.argv.index("--screenshot") + 1]
         except IndexError:
             screenshot = None
-    # 单实例保护：避免同时启动两个 Airflow（重复占屏、重复占用资源）
     if smoke_seconds is None and not no_uxplay:
         mutex = kernel32.CreateMutexW(None, False, "Global\\AirflowReceiverMutex")
-        if mutex and kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        if mutex and kernel32.GetLastError() == 183:
             log("another Airflow instance is running, exit")
             return 0
 
-    set_prevent_sleep(settings.prevent_sleep)  # 主线程上申请，随进程存活
+    set_prevent_sleep(settings.prevent_sleep)
     log(f"mode: standalone={settings.standalone} no_uxplay={no_uxplay} "
         f"smoke={smoke_seconds} display={settings.display_mode} "
         f"size={settings.video_size} quality={settings.video_quality} fps={settings.fps}")
@@ -2305,11 +1558,7 @@ def main() -> int:
     app.setApplicationName(APP_NAME)
 
     window = ReceiverWindow(settings, no_uxplay, smoke_seconds, screenshot)
-    ux_pid_fn = lambda: (  # noqa: E731
-        int(window._proc.processId())
-        if window._proc and window._proc.state() != QProcess.ProcessState.NotRunning
-        else 0
-    )
+    ux_pid_fn = window._uxplay_pid
     window._hook = GlobalHotkeyHook(
         int(window.winId()),
         dialog_check=lambda: window._dialog_open,
@@ -2325,6 +1574,7 @@ def main() -> int:
         ),
         toggle_vk_fn=lambda: TOGGLE_KEY_VK.get(window._settings.link_toggle_key, VK_F4),
         uxplay_pid_fn=ux_pid_fn,
+        log_fn=log,
     )
     window._hook.install()
     window._mouse_hook = GlobalMouseHook(
@@ -2343,6 +1593,7 @@ def main() -> int:
         enter_capture_callback=lambda: setattr(window, "_enter_capture_requested", True),
         mouse_speed_fn=lambda: window._settings.link_mouse_speed,
         natural_scroll_fn=lambda: window._settings.link_natural_scroll,
+        log_fn=log,
     )
     window._mouse_hook.install()
 

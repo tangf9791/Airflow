@@ -1,0 +1,470 @@
+# -*- coding: utf-8 -*-
+"""运行时环境与系统守护：uxplay 查找、--onedir 直跑、防火墙、Bonjour、mDNS 巡检与遥测解析。"""
+
+from __future__ import annotations
+
+import os
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from PyQt6.QtWidgets import QApplication
+
+from config import APP_NAME
+from win32_hooks import shell32
+
+FIREWALL_RULE = "Airflow uxplay"
+FIREWALL_LINK_RULE = "Airflow Link"
+
+
+def runtime_dir() -> Path:
+    """固定运行目录（LOCALAPPDATA/Airflow），供旧版单文件解压兜底使用。"""
+    return Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
+
+
+def _is_onedir_meipass(app_dir: Path, meipass: Path) -> bool:
+    """判断 sys._MEIPASS 是否位于安装目录内部（--onedir），而非临时 _MEI*。"""
+    try:
+        resolved_app = app_dir.resolve()
+        resolved_mei = meipass.resolve()
+        return resolved_mei == resolved_app or resolved_mei.is_relative_to(resolved_app)
+    except OSError:
+        return False
+
+
+def ensure_uxplay_runtime(app_version: str, log_fn=None) -> Path | None:
+    """定位或准备永久路径的 uxplay.exe。
+
+    --onedir 安装目录版（_internal\\uxplay）路径天然固定，直接返回，0ms 启动；
+    仅当处于 --onefile 临时目录（%TEMP%\\_MEI*）时才复制到 LOCALAPPDATA。
+    """
+    log = log_fn or (lambda _m: None)
+    if getattr(sys, "frozen", False):
+        app_dir = Path(sys.executable).resolve().parent
+        meipass_raw = getattr(sys, "_MEIPASS", "")
+        meipass = Path(meipass_raw) if meipass_raw else None
+        ext = app_dir / "uxplay" / "uxplay.exe"
+        if ext.is_file():
+            return ext
+        if meipass is not None and _is_onedir_meipass(app_dir, meipass):
+            bundled = meipass / "uxplay" / "uxplay.exe"
+            if bundled.is_file():
+                return bundled
+
+    stable = runtime_dir() / "uxplay"
+    exe = stable / "uxplay.exe"
+    marker = stable / ".bundle-version"
+    meipass_str = getattr(sys, "_MEIPASS", "")
+    src = Path(meipass_str) / "uxplay" if meipass_str else None
+    if src is not None and src.is_dir():
+        try:
+            fresh = (exe.is_file() and marker.is_file()
+                     and marker.read_text(encoding="utf-8", errors="ignore").strip() == app_version)
+        except OSError:
+            fresh = False
+        if not fresh:
+            log(f"runtime: 复制 uxplay 到固定目录 {stable}")
+            try:
+                stable.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(src, stable, dirs_exist_ok=True)
+                marker.write_text(app_version, encoding="utf-8")
+                log("runtime: 复制完成")
+            except (OSError, shutil.Error) as exc:
+                log(f"runtime: 复制失败（{exc}），继续使用现有文件")
+    return exe if exe.is_file() else None
+
+
+def kill_orphan_uxplay(log_fn=None) -> None:
+    """清理没有 Airflow 托管的残留 uxplay（上次异常退出留下的）。"""
+    log = log_fn or (lambda _m: None)
+    try:
+        res = subprocess.run(
+            ["taskkill", "/IM", "uxplay.exe", "/F"],
+            capture_output=True, text=True, timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if res.returncode == 0:
+            log("清理残留 uxplay 进程")
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _parse_firewall_rule_ok(output: str, exe_path: str) -> bool:
+    """解析 netsh show rule verbose 输出，判断放行规则是否启用且指向目标 exe。"""
+    if not output or not exe_path:
+        return False
+    text = output.lower()
+    if exe_path.lower() not in text:
+        return False
+    if "allow" not in text and "允许" not in text:
+        return False
+    for line in text.splitlines():
+        if ":" in line:
+            key, val = line.split(":", 1)
+            if key.strip() in ("enabled", "已启用") and val.strip() in ("no", "否"):
+                return False
+    return True
+
+
+def _firewall_rule_ok(exe: Path, rule_name: str = FIREWALL_RULE) -> bool:
+    """检查放行规则是否已存在且指向当前 exe。"""
+    try:
+        res = subprocess.run(
+            ["netsh", "advfirewall", "firewall", "show", "rule",
+             f"name={rule_name}", "verbose"],
+            capture_output=True, text=True, timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if res.returncode != 0:
+        return False
+    return _parse_firewall_rule_ok(res.stdout or "", str(exe))
+
+
+def ensure_firewall_rule(exe: Path, log_fn=None) -> None:
+    """确保 uxplay 的入站放行规则存在（只需一次管理员确认）。"""
+    log = log_fn or (lambda _m: None)
+    if _firewall_rule_ok(exe, FIREWALL_RULE):
+        return
+    log("firewall: 添加 uxplay 放行规则（如弹出 UAC 请点“是”）")
+    args = (f'/c netsh advfirewall firewall delete rule name="{FIREWALL_RULE}" >nul 2>&1 & '
+            f'netsh advfirewall firewall add rule name="{FIREWALL_RULE}" dir=in action=allow '
+            f'program="{exe}" enable=yes profile=any')
+    try:
+        shell32.ShellExecuteW(None, "runas", "cmd.exe", args, None, 0)
+    except OSError as exc:
+        log(f"firewall: 调用失败 {exc}")
+
+
+def ensure_link_firewall_rule(exe: Path, log_fn=None) -> None:
+    """确保 Airflow.exe 的伴侣/局域网分享入站规则存在（仅打包版，只需一次 UAC）。"""
+    log = log_fn or (lambda _m: None)
+    if _firewall_rule_ok(exe, FIREWALL_LINK_RULE):
+        return
+    log("firewall: 添加 Airflow Link 放行规则（如弹出 UAC 请点“是”）")
+    args = (f'/c netsh advfirewall firewall delete rule name="{FIREWALL_LINK_RULE}" >nul 2>&1 & '
+            f'netsh advfirewall firewall add rule name="{FIREWALL_LINK_RULE}" dir=in action=allow '
+            f'program="{exe}" enable=yes profile=any')
+    try:
+        shell32.ShellExecuteW(None, "runas", "cmd.exe", args, None, 0)
+    except OSError as exc:
+        log(f"firewall: Airflow Link 调用失败 {exc}")
+
+
+def _bonjour_state() -> str:
+    """查询 Bonjour Service 状态：MISSING | RUNNING | STOP_PENDING | START_PENDING | STOPPED | UNKNOWN。"""
+    try:
+        res = subprocess.run(
+            ["sc", "query", "Bonjour Service"],
+            capture_output=True, text=True, timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "UNKNOWN"
+    if res.returncode != 0:
+        return "MISSING"
+    out = (res.stdout or "").upper()
+    for state in ("STOP_PENDING", "START_PENDING", "RUNNING", "STOPPED"):
+        if state in out:
+            return state
+    return "UNKNOWN"
+
+
+def _wait_bonjour_running(timeout: float = 12.0, process_qt_events: bool = True) -> bool:
+    """轮询等待 Bonjour Service 进入 RUNNING 状态。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _bonjour_state() == "RUNNING":
+            return True
+        if process_qt_events:
+            app = QApplication.instance()
+            if app is not None:
+                app.processEvents()
+        time.sleep(0.4)
+    return _bonjour_state() == "RUNNING"
+
+
+def restart_bonjour(log_fn=None, process_qt_events: bool = True) -> bool:
+    """重启 Bonjour 服务（需管理员），清除 IP 变化后残留的 mDNS 注册并等待就绪。"""
+    log = log_fn or (lambda _m: None)
+    log("bonjour: 重启服务以刷新 mDNS 注册")
+    try:
+        rc = shell32.ShellExecuteW(
+            None, "runas", "cmd.exe",
+            '/c net stop "Bonjour Service" /y & taskkill /IM mDNSResponder.exe /F >nul 2>&1 & net start "Bonjour Service"',
+            None, 0,
+        )
+        if not rc or int(rc) <= 32:
+            log(f"bonjour: 重启授权失败 rc={rc}")
+            return False
+    except OSError as exc:
+        log(f"bonjour: 重启失败 {exc}")
+        return False
+    ok = _wait_bonjour_running(15.0, process_qt_events=process_qt_events)
+    log(f"bonjour: 重启后状态={_bonjour_state()} (ok={ok})")
+    return ok
+
+
+def ensure_bonjour_running(log_fn=None, process_qt_events: bool = True) -> bool:
+    """Bonjour 服务若存在但未运行，尝试启动并等待其进入 RUNNING。"""
+    log = log_fn or (lambda _m: None)
+    state = _bonjour_state()
+    if state == "RUNNING":
+        return True
+    if state == "MISSING":
+        return False
+    if state in ("START_PENDING", "STOP_PENDING"):
+        log(f"bonjour: 当前状态 {state}，等待过渡完成")
+        if _wait_bonjour_running(6.0, process_qt_events=process_qt_events):
+            return True
+        state = _bonjour_state()
+    log(f"bonjour: 服务未运行（{state}），尝试启动")
+    if state == "STOP_PENDING":
+        try:
+            rc = shell32.ShellExecuteW(
+                None, "runas", "cmd.exe",
+                '/c taskkill /IM mDNSResponder.exe /F >nul 2>&1 & sc start "Bonjour Service"',
+                None, 0,
+            )
+            if rc and int(rc) > 32:
+                return _wait_bonjour_running(10.0, process_qt_events=process_qt_events)
+        except OSError as exc:
+            log(f"bonjour: 强启失败 {exc}")
+        return False
+    try:
+        subprocess.run(
+            ["sc", "start", "Bonjour Service"], capture_output=True, timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if _wait_bonjour_running(4.0, process_qt_events=process_qt_events):
+        return True
+    try:
+        rc = shell32.ShellExecuteW(
+            None, "runas", "cmd.exe", '/c sc start "Bonjour Service"', None, 0,
+        )
+        if rc and int(rc) > 32:
+            return _wait_bonjour_running(10.0, process_qt_events=process_qt_events)
+    except OSError as exc:
+        log(f"bonjour: 提权启动失败 {exc}")
+    return _bonjour_state() == "RUNNING"
+
+
+def resolve_uxplay() -> Path | None:
+    """按优先级查找 uxplay.exe（外部 uxplay\\ > --onedir _internal\\uxplay\\ > 缓存）。"""
+    env = os.environ.get("UXPLAY_EXE")
+    if env and Path(env).is_file():
+        return Path(env)
+    if getattr(sys, "frozen", False):
+        app_dir = Path(sys.executable).resolve().parent
+        meipass = Path(getattr(sys, "_MEIPASS", app_dir))
+        candidates = [app_dir, app_dir / "uxplay"]
+        if _is_onedir_meipass(app_dir, meipass):
+            candidates.append(meipass / "uxplay")
+        candidates += [runtime_dir() / "uxplay", meipass / "uxplay", Path.cwd()]
+    else:
+        app_dir = Path(__file__).resolve().parent
+        candidates = [app_dir, app_dir / "uxplay", Path.cwd()]
+    for d in candidates:
+        p = d / "uxplay.exe"
+        if p.is_file():
+            return p
+    found = shutil.which("uxplay.exe")
+    return Path(found) if found else None
+
+
+def gstreamer_env(uxplay_path: Path) -> dict[str, str]:
+    """Windows GStreamer 版 uxplay 需要指定插件/扫描器路径。"""
+    d = uxplay_path.parent
+    env: dict[str, str] = {}
+    if (d / "bin").is_dir():
+        env["PATH"] = str(d / "bin") + os.pathsep + os.environ.get("PATH", "")
+    if (d / "lib" / "gstreamer-1.0").is_dir():
+        env["GST_PLUGIN_PATH"] = str(d / "lib" / "gstreamer-1.0")
+    scanner = d / "libexec" / "gstreamer-1.0" / "gst-plugin-scanner.exe"
+    if scanner.is_file():
+        env["GST_PLUGIN_SCANNER"] = str(scanner)
+    schemas = d / "share" / "glib-2.0" / "schemas"
+    if schemas.is_dir():
+        env["GSETTINGS_SCHEMA_DIR"] = str(schemas)
+    return env
+
+
+def bonjour_installed() -> bool:
+    """检查 Bonjour 服务是否已安装。"""
+    try:
+        res = subprocess.run(
+            ["sc", "query", "Bonjour Service"],
+            capture_output=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return res.returncode == 0
+    except OSError:
+        return False
+
+
+def find_bonjour_msi() -> Path | None:
+    app_dir = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
+    meipass = Path(getattr(sys, "_MEIPASS", app_dir))
+    for base in (app_dir, meipass, Path.cwd()):
+        p = base / "uxplay" / "third_party" / "Bonjour64.msi"
+        if p.is_file():
+            return p
+    return None
+
+
+def install_bonjour(log_fn=None) -> bool:
+    """自动安装 Apple Bonjour（申请管理员权限，静默安装并等待完成）。"""
+    log = log_fn or (lambda _m: None)
+    msi = find_bonjour_msi()
+    if msi is None:
+        log("bonjour: installer not found")
+        return False
+    log(f"bonjour: installing from {msi}")
+    args = f'/i "{msi}" /passive /norestart'
+    rc = shell32.ShellExecuteW(None, "runas", "msiexec.exe", args, None, 1)
+    if not rc or int(rc) <= 32:
+        log(f"bonjour: launch failed rc={rc}（用户取消或权限不足）")
+        return False
+    deadline = time.monotonic() + 240
+    while time.monotonic() < deadline:
+        if bonjour_installed():
+            log("bonjour: installed")
+            return True
+        app = QApplication.instance()
+        if app is not None:
+            app.processEvents()
+        time.sleep(0.5)
+    log("bonjour: install timeout")
+    return bonjour_installed()
+
+
+def find_dnssd_exe() -> str | None:
+    """查找 Apple Bonjour 附带的 dns-sd.exe。"""
+    found = shutil.which("dns-sd.exe") or shutil.which("dns-sd")
+    if found:
+        return found
+    sys32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "dns-sd.exe"
+    return str(sys32) if sys32.is_file() else None
+
+
+def check_airplay_mdns(device_name: str, timeout: float = 2.5) -> bool:
+    """巡检 _airplay._tcp.local 是否在 Bonjour 广播中可见。"""
+    exe = find_dnssd_exe()
+    if not exe or not device_name:
+        return True
+    try:
+        proc = subprocess.Popen(
+            [exe, "-B", "_airplay._tcp", "local."],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except OSError:
+        return True
+    out = ""
+    try:
+        try:
+            out, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out, _ = proc.communicate()
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    return device_name.lower() in (out or "").lower()
+
+
+def _parse_fps_plist(xml_text: str) -> dict | None:
+    """解析 uxplay -FPSdata 输出的 Apple XML plist 遥测块。"""
+    if not xml_text or "<plist" not in xml_text:
+        return None
+    try:
+        data = plistlib.loads(xml_text.encode("utf-8", errors="ignore"))
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(data, dict):
+        return None
+    tx_bps = float(data.get("txUsageAvg", 0) or 0) * 8.0
+    cap_bps = float(data.get("txCapacityAvg", 0) or 0) * 8.0
+    return {
+        "encoder_fps": float(data.get("encoderCurrentFPS", 0) or 0),
+        "sent_fps": float(data.get("sentFramesAvg", 0) or 0),
+        "submit_fps": float(data.get("submitSurfaceFPS", 0) or 0),
+        "rtt_ms": int(round(float(data.get("rttAvg", 0) or 0))),
+        "loss": float(data.get("lossAvg", 0) or 0),
+        "tx_mbps": tx_bps / 1_000_000.0,
+        "cap_mbps": cap_bps / 1_000_000.0,
+    }
+
+
+def _classify_uxplay_event(data: str) -> dict:
+    """解析 uxplay 日志输出片段，提取设备信息、连接/断开、mDNS 错误与帧率遥测。"""
+    evt: dict = {
+        "mac": "",
+        "ip": "",
+        "model": "",
+        "connected": False,
+        "disconnected": False,
+        "dnssd_failed": False,
+        "fps": None,
+        "is_fps_only": False,
+    }
+    if not data:
+        return evt
+    mo_mac = re.search(r"deviceID\s*=\s*([0-9A-Fa-f:]{17})", data)
+    if mo_mac:
+        evt["mac"] = mo_mac.group(1).upper()
+    mo_ip = re.search(r"Remote:\s*([0-9a-fA-F:.]+)", data)
+    if mo_ip:
+        evt["ip"] = mo_ip.group(1)
+    if "connection request from" in data:
+        evt["connected"] = True
+        mo = re.search(r"connection request from .*?\(([^)]+)\)", data)
+        if mo:
+            evt["model"] = mo.group(1)
+    if "Begin streaming" in data:
+        evt["connected"] = True
+    if ("dnssd_register_raop failed" in data
+            or "dnssd_register_airplay failed" in data):
+        evt["dnssd_failed"] = True
+    if ("Connection closed" in data
+            or "raop_rtp_mirror->running is no longer true" in data
+            or "Output window was closed" in data
+            or "raop_rtp_mirror stopped" in data):
+        evt["disconnected"] = True
+
+    fps_pat = re.compile(r"(?:\bfps\b\s*[:=]\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*fps\b)", re.I)
+    non_empty = [ln.strip() for ln in data.splitlines() if ln.strip()]
+    fps_lines = 0
+    for ln in non_empty:
+        mo_fps = fps_pat.search(ln)
+        if mo_fps:
+            val_str = mo_fps.group(1) or mo_fps.group(2)
+            try:
+                evt["fps"] = float(val_str)
+                fps_lines += 1
+            except ValueError:
+                pass
+    if (
+        evt["fps"] is not None
+        and non_empty
+        and fps_lines == len(non_empty)
+        and not evt["mac"]
+        and not evt["ip"]
+        and not evt["model"]
+        and not evt["connected"]
+        and not evt["disconnected"]
+        and not evt["dnssd_failed"]
+    ):
+        evt["is_fps_only"] = True
+    return evt

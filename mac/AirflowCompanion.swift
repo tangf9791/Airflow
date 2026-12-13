@@ -11,6 +11,13 @@ struct CompanionConfig: Codable {
     var token: String
 }
 
+struct DiscoveredPC: Equatable {
+    var name: String
+    var ip: String?
+    var host: String?
+    var port: UInt16
+}
+
 enum DisplayChoice: Equatable {
     case auto
     case main
@@ -21,11 +28,14 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var statusItem: NSStatusItem!
     private var statusMenuItem: NSMenuItem!
     private var detailMenuItem: NSMenuItem!
+    private var discoveredMenu: NSMenu!
     private var displayMenu: NSMenu!
     private var accessMenuItem: NSMenuItem!
+    private var loginMenuItem: NSMenuItem!
 
     private var config = CompanionConfig(host: "127.0.0.1", backupHost: nil, port: 24810, token: "")
     private var connection: NWConnection?
+    private var browser: NWBrowser?
     private let netQueue = DispatchQueue(label: "com.airflow.companion.net")
     private var recvBuffer = Data()
     private var useBackupHost = false
@@ -34,6 +44,9 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var lastRttMs: Int?
     private var lastErrorText: String = ""
     private var activeTargetHost: String = ""
+    private var discoveredPCs: [DiscoveredPC] = []
+    private var hasPromptedPairing = false
+    private var pairingDialogOpen = false
     private let logPath = "/tmp/airflow-companion.log"
 
     private var displayChoice: DisplayChoice = .auto
@@ -56,16 +69,40 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         0x36, 0x37, 0x38, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E
     ]
 
+    private var configURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/airflow-companion.json")
+    }
+
+    private var launchAgentURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents/com.airflow.companion.plist")
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         try? "".write(toFile: logPath, atomically: true, encoding: .utf8)
         loadConfig()
         parseCliArgs()
-        writeLog("launched host=\(config.host) backup=\(config.backupHost ?? "") port=\(config.port) tokenLen=\(config.token.count)")
+        writeLog("launched v3.0.0 host=\(config.host) backup=\(config.backupHost ?? "") port=\(config.port) tokenLen=\(config.token.count)")
         setupStatusBar()
         let trusted = promptAccessibilityIfNeeded(prompt: true)
         writeLog("accessibility trusted=\(trusted)")
         startClipboardWatcher()
-        connectNext()
+        startBonjourBrowser()
+
+        if !config.token.isEmpty && config.host != "127.0.0.1" {
+            netQueue.async { [weak self] in
+                self?.connectNext()
+            }
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self = self else { return }
+                if !self.isConnected && !self.hasPromptedPairing && !self.pairingDialogOpen {
+                    self.hasPromptedPairing = true
+                    self.showPairingDialog()
+                }
+            }
+        }
     }
 
     private func writeLog(_ msg: String) {
@@ -84,17 +121,26 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     func applicationWillTerminate(_ notification: Notification) {
         pasteboardTimer?.invalidate()
+        browser?.cancel()
         connection?.cancel()
     }
 
     private func loadConfig() {
-        let url = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".config/airflow-companion.json")
-        guard let data = try? Data(contentsOf: url),
+        guard let data = try? Data(contentsOf: configURL),
               let decoded = try? JSONDecoder().decode(CompanionConfig.self, from: data) else {
             return
         }
         config = decoded
+    }
+
+    private func saveConfig() {
+        let dir = configURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(config) {
+            try? data.write(to: configURL, options: .atomic)
+        }
     }
 
     private func parseCliArgs() {
@@ -131,9 +177,21 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         detailMenuItem.isEnabled = false
         menu.addItem(detailMenuItem)
 
+        let pairItem = NSMenuItem(title: "配对 / 修改 Windows 连接…", action: #selector(openPairingDialog), keyEquivalent: "p")
+        pairItem.target = self
+        menu.addItem(pairItem)
+
+        let discoveredRoot = NSMenuItem(title: "发现的 Windows 电脑", action: nil, keyEquivalent: "")
+        discoveredMenu = NSMenu()
+        discoveredRoot.submenu = discoveredMenu
+        menu.addItem(discoveredRoot)
+        rebuildDiscoveredMenu()
+
         let reconnectItem = NSMenuItem(title: "立即重连", action: #selector(reconnectNow), keyEquivalent: "r")
         reconnectItem.target = self
         menu.addItem(reconnectItem)
+
+        menu.addItem(NSMenuItem.separator())
 
         let displayRoot = NSMenuItem(title: "目标显示器", action: nil, keyEquivalent: "")
         displayMenu = NSMenu()
@@ -145,6 +203,10 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         accessMenuItem.target = self
         menu.addItem(accessMenuItem)
 
+        loginMenuItem = NSMenuItem(title: "登录时自动启动", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+        loginMenuItem.target = self
+        menu.addItem(loginMenuItem)
+
         menu.addItem(NSMenuItem.separator())
         let quitItem = NSMenuItem(title: "退出 Airflow 伴侣", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
@@ -155,12 +217,220 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     func menuWillOpen(_ menu: NSMenu) {
         rebuildDisplayMenu()
+        rebuildDiscoveredMenu()
         let trusted = AXIsProcessTrusted()
         accessMenuItem.title = trusted
             ? "辅助功能权限：已授权 ✓"
             : "⚠ 辅助功能未生效（若已勾选请点「-」移除再重加）"
+        loginMenuItem.state = isLaunchAtLoginEnabled() ? .on : .off
         updateDetailText()
     }
+
+    // MARK: - Bonjour Auto-Discovery
+
+    private func startBonjourBrowser() {
+        let params = NWParameters.tcp
+        let descriptor = NWBrowser.Descriptor.bonjourWithTXTRecord(type: "_airflow-link._tcp", domain: "local.")
+        let b = NWBrowser(for: descriptor, using: params)
+        browser = b
+        b.browseResultsChangedHandler = { [weak self] results, _ in
+            guard let self = self else { return }
+            var found: [DiscoveredPC] = []
+            for res in results {
+                var pcName = "Windows PC"
+                var port: UInt16 = 24810
+                if case .service(let name, _, _, _) = res.endpoint {
+                    pcName = name
+                }
+                var ipVal: String?
+                var hostVal: String?
+                if case .bonjour(let txt) = res.metadata {
+                    let dict = txt.dictionary
+                    if let s = dict["ip"], !s.isEmpty { ipVal = s }
+                    if let h = dict["host"], !h.isEmpty { hostVal = h }
+                    if let pStr = dict["port"], let p = UInt16(pStr) { port = p }
+                }
+                if ipVal != nil || hostVal != nil {
+                    found.append(DiscoveredPC(name: pcName, ip: ipVal, host: hostVal, port: port))
+                }
+            }
+            self.discoveredPCs = found
+            if !found.isEmpty {
+                self.writeLog("bonjour discovered \(found.count) PC(s): \(found.map { "\($0.name)@\($0.ip ?? $0.host ?? "?")" }.joined(separator: ", "))")
+            }
+            if let first = found.first, let targetIP = first.ip ?? first.host {
+                var changed = false
+                if self.config.host == "127.0.0.1" || self.config.host.isEmpty {
+                    self.config.host = targetIP
+                    self.config.backupHost = first.host
+                    self.config.port = first.port
+                    changed = true
+                } else if !self.isConnected && !self.config.token.isEmpty && targetIP != self.config.host {
+                    self.config.host = targetIP
+                    self.config.backupHost = first.host
+                    changed = true
+                }
+                if changed {
+                    self.saveConfig()
+                    if !self.config.token.isEmpty && !self.isConnected {
+                        self.connectNext()
+                    }
+                }
+            }
+            DispatchQueue.main.async {
+                self.rebuildDiscoveredMenu()
+            }
+        }
+        b.stateUpdateHandler = { [weak self] state in
+            if case .failed(let err) = state {
+                self?.writeLog("bonjour browser failed: \(err)")
+            }
+        }
+        b.start(queue: netQueue)
+    }
+
+    private func rebuildDiscoveredMenu() {
+        discoveredMenu?.removeAllItems()
+        if discoveredPCs.isEmpty {
+            let empty = NSMenuItem(title: "未扫描到运行中的 Airflow（请确认同一 Wi-Fi）", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            discoveredMenu?.addItem(empty)
+            return
+        }
+        for (idx, pc) in discoveredPCs.enumerated() {
+            let addr = pc.ip ?? pc.host ?? ""
+            let item = NSMenuItem(
+                title: "\(pc.name)（\(addr)）",
+                action: #selector(selectDiscoveredPC(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.tag = idx
+            if addr == config.host {
+                item.state = .on
+            }
+            discoveredMenu?.addItem(item)
+        }
+    }
+
+    @objc private func selectDiscoveredPC(_ sender: NSMenuItem) {
+        let idx = sender.tag
+        guard idx >= 0 && idx < discoveredPCs.count else { return }
+        let pc = discoveredPCs[idx]
+        if let ip = pc.ip ?? pc.host {
+            config.host = ip
+            config.backupHost = pc.host
+            config.port = pc.port
+            saveConfig()
+            if config.token.isEmpty {
+                showPairingDialog()
+            } else {
+                reconnectNow()
+            }
+        }
+    }
+
+    // MARK: - Native GUI Pairing Dialog
+
+    @objc private func openPairingDialog() {
+        showPairingDialog()
+    }
+
+    private func showPairingDialog() {
+        guard !pairingDialogOpen else { return }
+        pairingDialogOpen = true
+        defer { pairingDialogOpen = false }
+
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "连接 Windows 端 Airflow"
+        alert.informativeText = "在 Windows 投屏等待页或「设置 → Mac 控制」可查看 IP 与 6 位配对口令。"
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "连接并保存")
+        alert.addButton(withTitle: "取消")
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 96))
+
+        let defaultHost: String
+        if !config.host.isEmpty && config.host != "127.0.0.1" {
+            defaultHost = config.host
+        } else if let first = discoveredPCs.first {
+            defaultHost = first.ip ?? first.host ?? ""
+        } else {
+            defaultHost = ""
+        }
+
+        let hostLabel = NSTextField(labelWithString: "Windows IP：")
+        hostLabel.frame = NSRect(x: 0, y: 66, width: 92, height: 22)
+        let hostField = NSTextField(string: defaultHost)
+        hostField.placeholderString = "例如 192.168.10.40"
+        hostField.frame = NSRect(x: 96, y: 64, width: 220, height: 24)
+
+        let tokenLabel = NSTextField(labelWithString: "6 位配对码：")
+        tokenLabel.frame = NSRect(x: 0, y: 34, width: 92, height: 22)
+        let tokenField = NSTextField(string: config.token)
+        tokenField.placeholderString = "输入 Windows 端显示的 6 位数字"
+        tokenField.frame = NSRect(x: 96, y: 32, width: 220, height: 24)
+
+        let portLabel = NSTextField(labelWithString: "服务端口：")
+        portLabel.frame = NSRect(x: 0, y: 2, width: 92, height: 22)
+        let portField = NSTextField(string: String(config.port))
+        portField.frame = NSRect(x: 96, y: 0, width: 100, height: 24)
+
+        container.addSubview(hostLabel)
+        container.addSubview(hostField)
+        container.addSubview(tokenLabel)
+        container.addSubview(tokenField)
+        container.addSubview(portLabel)
+        container.addSubview(portField)
+        alert.accessoryView = container
+
+        let resp = alert.runModal()
+        guard resp == .alertFirstButtonReturn else { return }
+
+        let h = hostField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let t = tokenField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let p = UInt16(portField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 24810
+        guard !h.isEmpty else { return }
+
+        config.host = h
+        config.token = t
+        config.port = p
+        lastErrorText = ""
+        saveConfig()
+        writeLog("pairing dialog saved host=\(h) port=\(p) tokenLen=\(t.count)")
+        reconnectNow()
+    }
+
+    // MARK: - Launch at Login
+
+    private func isLaunchAtLoginEnabled() -> Bool {
+        FileManager.default.fileExists(atPath: launchAgentURL.path)
+    }
+
+    @objc private func toggleLaunchAtLogin() {
+        let fm = FileManager.default
+        if isLaunchAtLoginEnabled() {
+            try? fm.removeItem(at: launchAgentURL)
+            writeLog("launch at login disabled")
+        } else {
+            let exePath = Bundle.main.executablePath ?? "/Applications/Airflow Companion.app/Contents/MacOS/AirflowCompanion"
+            let dir = launchAgentURL.deletingLastPathComponent()
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let plist: [String: Any] = [
+                "Label": "com.airflow.companion",
+                "ProgramArguments": [exePath],
+                "RunAtLoad": true,
+            ]
+            if let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) {
+                try? data.write(to: launchAgentURL, options: .atomic)
+            }
+            writeLog("launch at login enabled: \(exePath)")
+        }
+        loginMenuItem.state = isLaunchAtLoginEnabled() ? .on : .off
+    }
+
+    // MARK: - Actions & Displays
 
     @objc private func reconnectNow() {
         writeLog("manual reconnect requested")
@@ -274,6 +544,9 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                 self.statusMenuItem.title = trusted
                     ? "状态：已连接 Windows\(rttText)"
                     : "状态：已连接（⚠ 未获辅助功能权限，点击/键盘无效）"
+            } else if self.config.token.isEmpty || self.config.host == "127.0.0.1" {
+                self.statusItem.button?.title = "Airflow ⚙"
+                self.statusMenuItem.title = "状态：未配对（点击「配对 / 修改 Windows 连接」）"
             } else {
                 self.statusItem.button?.title = "Airflow…"
                 let hostText = self.activeTargetHost.isEmpty ? self.config.host : self.activeTargetHost
@@ -281,6 +554,8 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             }
         }
     }
+
+    // MARK: - TCP Client
 
     private func connectNext() {
         reconnectWork?.cancel()
@@ -295,6 +570,11 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
         useBackupHost.toggle()
         activeTargetHost = targetHost
+
+        guard !targetHost.isEmpty, targetHost != "127.0.0.1" else {
+            updateStatusUI()
+            return
+        }
 
         let tcpOpts = NWProtocolTCP.Options()
         tcpOpts.noDelay = true
@@ -322,7 +602,7 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                 self.lastErrorText = "等待网络/权限：\(err.localizedDescription)"
                 self.writeLog("state=waiting (\(targetHost)): \(err)")
                 self.updateStatusUI()
-                // 不立即 cancel，给 macOS 15+ 本地网络弹窗留出授权时间，6 秒未恢复再切换备用地址重连
+                // 给 macOS 15+ 本地网络弹窗留出授权时间，6 秒未恢复再切换备用地址重连
                 self.scheduleReconnect(delay: 6.0)
             case .failed(let err):
                 self.isConnected = false
@@ -405,7 +685,9 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         case "error":
             let reason = (obj["reason"] as? String) ?? "unknown"
             writeLog("server error: \(reason)")
-            lastErrorText = (reason == "bad_token") ? "配对口令不匹配（请重新运行安装命令）" : "服务端拒绝：\(reason)"
+            lastErrorText = (reason == "bad_token")
+                ? "配对口令不匹配（点「配对 / 修改 Windows 连接」重输 6 位口令）"
+                : "服务端拒绝：\(reason)"
             isConnected = false
             updateStatusUI()
         case "ping":
@@ -447,6 +729,8 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             break
         }
     }
+
+    // MARK: - Event Injection (Scheme A Relative + Fallback)
 
     private func currentCursorLocation() -> CGPoint {
         return CGEvent(source: nil)?.location ?? .zero

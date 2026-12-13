@@ -1,49 +1,61 @@
 # -*- coding: utf-8 -*-
-"""局域网分享：把 Mac 客户端脚本通过 HTTP 提供给同网段的 Mac 下载。"""
+"""局域网分享：向同网段 Mac 提供一键 .dmg 下载页（及终端源码安装兜底）。"""
 
 from __future__ import annotations
 
 import html
 import io
+import sys
 import threading
 import time
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import kvm
 
 _DEFAULT_PORT = 8123
 _MAX_TRIES = 20
+RELEASE_DMG_URL = "https://github.com/tangf9791/Airflow/releases/latest/download/Airflow-Companion-universal.dmg"
 
 _PAGE = """<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Airflow · Mac 伴侣与客户端</title>
+<title>Airflow · Mac 伴侣下载与配对</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
   body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
     background: radial-gradient(1200px 600px at 20% 0%, #1b2a4a 0%, #0d0f14 60%);
     color: #e8e8ec; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; padding: 28px; }
-  .card { width: min(660px, 100%); background: rgba(255,255,255,.04); border: 1px solid rgba(255,255,255,.09);
+  .card { width: min(680px, 100%); background: rgba(255,255,255,.04); border: 1px solid rgba(255,255,255,.09);
     border-radius: 18px; padding: 30px; }
   h1 { margin: 0 0 4px; font-size: 26px; }
-  .sub { margin: 0 0 22px; color: #9aa3b2; font-size: 14px; }
+  .sub { margin: 0 0 20px; color: #9aa3b2; font-size: 14px; }
+  .pair-box { display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    background: rgba(56,189,248,.08); border: 1px solid rgba(56,189,248,.28); border-radius: 14px;
+    padding: 16px 20px; margin-bottom: 18px; flex-wrap: wrap; }
+  .pair-code { font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 30px; font-weight: 800;
+    letter-spacing: 4px; color: #7dd3fc; }
+  .pair-meta { color: #cbd5e1; font-size: 13px; margin-top: 4px; }
+  .mini-btn { padding: 8px 14px; border-radius: 8px; border: 1px solid #38bdf8; background: rgba(56,189,248,.16);
+    color: #e0f2fe; cursor: pointer; font-size: 13px; font-weight: 600; }
   .big { display: block; width: 100%; text-align: center; text-decoration: none; padding: 15px 18px;
     border-radius: 12px; border: none; cursor: pointer; font-size: 16px; font-weight: 700;
-    background: linear-gradient(135deg, #38bdf8, #7c3aed); color: #fff; margin: 10px 0; }
+    background: linear-gradient(135deg, #38bdf8, #6366f1); color: #fff; margin: 10px 0; }
   .big.alt { background: #1e293b; border: 1px solid #3b4a63; color: #dbeafe; font-weight: 600; font-size: 15px; }
   .big:active { transform: translateY(1px); }
-  .step { color: #9aa3b2; font-size: 13px; line-height: 1.75; margin: 8px 0 0; }
+  .step { color: #cbd5e1; font-size: 13.5px; line-height: 1.85; margin: 12px 0 0; padding-left: 18px; }
+  .warn { margin-top: 12px; padding: 10px 14px; border-radius: 10px; background: rgba(245,158,11,.10);
+    border: 1px solid rgba(245,158,11,.25); color: #fcd34d; font-size: 12.5px; line-height: 1.65; }
   .cmd { margin: 10px 0 4px; padding: 13px 15px; border-radius: 10px; background: #0a0d13; border: 1px solid #2a3444;
     font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 12.5px; color: #7dd3fc;
     white-space: pre-wrap; word-break: break-all; user-select: text; -webkit-user-select: text; }
-  .ok { color: #34d399; font-size: 13px; display: none; margin-top: 6px; }
-  .note { margin-top: 14px; color: #f0a04b; font-size: 12px; line-height: 1.7; }
+  .ok { color: #34d399; font-size: 13px; display: none; margin-left: 8px; }
   .meta { margin-top: 22px; color: #6f7889; font-size: 12px; }
-  h2 { margin: 22px 0 4px; font-size: 15px; color: #c9d1e0; }
+  h2 { margin: 18px 0 4px; font-size: 15px; color: #c9d1e0; }
   details { margin-top: 18px; border-top: 1px solid rgba(255,255,255,.08); padding-top: 14px; }
   summary { cursor: pointer; color: #9aa3b2; font-size: 13px; }
 </style>
@@ -51,18 +63,39 @@ _PAGE = """<!doctype html>
 <body>
   <div class="card">
     <h1>Airflow Mac 伴侣</h1>
-    <p class="sub">原生菜单栏应用（无第三方依赖）· 窗口级键鼠控制 + 双向剪贴板同步</p>
+    <p class="sub">原生菜单栏应用（Apple Silicon + Intel 通用）· 自动发现本机 + 键鼠无缝接管 + 剪贴板同步</p>
 
-    <h2>Mac 终端一行编译安装（推荐）</h2>
-    <div class="cmd" id="cmdCompanion">curl -fsSL http://{{IP}}:{{PORT}}/companion.sh | bash</div>
-    <button class="big" onclick="copyById('cmdCompanion', 'okCompanion')">复制安装命令</button>
-    <span class="ok" id="okCompanion">已复制，去 Mac 终端粘贴回车即可</span>
-    <p class="step">会在 Mac 端原生编译为 <b>/Applications/Airflow Companion.app</b>（约 3~5 秒）。
-    首次运行请在「系统设置 → 隐私与安全性 → 辅助功能」勾选 <b>Airflow Companion</b>。
-    在 Windows 投屏窗口按 <b>F4</b> 即可随时接管/释放 Mac 键鼠，剪贴板自动双向同步。</p>
+    <div class="pair-box">
+      <div>
+        <div style="font-size:12px;color:#94a3b8;">6 位配对口令</div>
+        <div class="pair-code" id="pairToken">{{LINK_TOKEN}}</div>
+        <div class="pair-meta">Windows 地址：{{IP}}:{{LINK_PORT}}（自动发现，也可手动填）</div>
+      </div>
+      <div>
+        <button class="mini-btn" onclick="copyById('pairToken', 'okToken')">复制口令</button>
+        <span class="ok" id="okToken">已复制 ✓</span>
+      </div>
+    </div>
+
+    <a class="big" href="/Airflow-Companion.dmg">一键下载 Mac 伴侣 (.dmg)</a>
+    <ol class="step">
+      <li>双击打开下载的 <b>Airflow-Companion.dmg</b>，把 <b>Airflow Companion</b> 拖进 <b>Applications（应用程序）</b>；</li>
+      <li>打开 App，它会自动发现这台 Windows 电脑，弹窗中输入上方 <b>6 位配对口令</b>；</li>
+      <li>按提示在「系统设置 → 隐私与安全性」开启 <b>辅助功能</b> 与 <b>本地网络</b> 权限即可。</li>
+    </ol>
+    <div class="warn">
+      首次打开如遇 macOS 提示“无法验证开发者”，只需到「系统设置 → 隐私与安全性」底部点一次 <b>「仍要打开」</b> 即可永久正常使用。
+    </div>
 
     <details>
-      <summary>旧版兼容方案：Deskflow KVM 客户端（不推荐）</summary>
+      <summary>开发者方式：终端一行源码编译安装（自动写入配对配置）</summary>
+      <div class="cmd" id="cmdCompanion">curl -fsSL http://{{IP}}:{{PORT}}/companion.sh | bash</div>
+      <button class="big alt" onclick="copyById('cmdCompanion', 'okCompanion')">复制终端安装命令</button>
+      <span class="ok" id="okCompanion">已复制，去 Mac 终端粘贴回车即可</span>
+    </details>
+
+    <details>
+      <summary>旧版兼容方案：Deskflow KVM 客户端</summary>
       <h2>方式一：下载后双击</h2>
       <a class="big alt" href="/client.zip">下载 Deskflow 客户端脚本（.zip）</a>
       <h2>方式二：终端一行命令</h2>
@@ -93,6 +126,19 @@ _PAGE = """<!doctype html>
 """
 
 
+def find_companion_dmg() -> Path | None:
+    """查找随包或仓库本地预编译的 Mac Companion .dmg。"""
+    app_dir = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
+    meipass = Path(getattr(sys, "_MEIPASS", app_dir))
+    names = ("Airflow-Companion-universal.dmg", "Airflow-Companion.dmg")
+    for base in (app_dir, meipass, Path.cwd()):
+        for name in names:
+            for p in (base / "mac" / name, base / name):
+                if p.is_file():
+                    return p
+    return None
+
+
 def build_client_zip() -> bytes | None:
     """把 .command 打包成 zip，并写入 Unix 执行权限（解压后可直接双击）。"""
     text = kvm.mac_client_text()
@@ -101,7 +147,7 @@ def build_client_zip() -> bytes | None:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         info = zipfile.ZipInfo("Airflow-Mac-Client.command")
-        info.create_system = 3          # Unix：让 macOS 保留权限
+        info.create_system = 3
         info.external_attr = 0o100755 << 16
         info.compress_type = zipfile.ZIP_DEFLATED
         info.date_time = time.localtime()[:6]
@@ -131,16 +177,47 @@ def build_companion_script(share_port: int, link_port: int, link_token: str) -> 
     return out
 
 
-class _Handler(BaseHTTPRequestHandler):
-    server_version = "AirflowLanShare/1.0"
+def render_share_page(ip: str, share_port: int, link_port: int, link_token: str) -> str:
+    return (
+        _PAGE.replace("{{IP}}", html.escape(ip))
+             .replace("{{PORT}}", str(share_port))
+             .replace("{{LINK_PORT}}", str(link_port))
+             .replace("{{LINK_TOKEN}}", html.escape(link_token or "无需口令"))
+    )
 
-    def log_message(self, fmt, *args):  # 静默访问日志，避免刷屏
+
+class _Handler(BaseHTTPRequestHandler):
+    server_version = "AirflowLanShare/3.0"
+
+    def log_message(self, fmt, *args):
         pass
 
     def _send_html(self, body: str) -> None:
         data = body.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_dmg(self) -> None:
+        dmg = find_companion_dmg()
+        if dmg is None:
+            self.send_response(302)
+            self.send_header("Location", RELEASE_DMG_URL)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        try:
+            data = dmg.read_bytes()
+        except OSError:
+            self.send_error(500, "dmg read failed")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-apple-diskimage")
+        self.send_header("Content-Disposition",
+                         'attachment; filename="Airflow-Companion-universal.dmg"')
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -219,7 +296,9 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
-        if path in ("/companion.sh", "/companion"):
+        if path in ("/Airflow-Companion.dmg", "/Airflow-Companion-universal.dmg", "/companion.dmg"):
+            self._send_dmg()
+        elif path in ("/companion.sh", "/companion"):
             self._send_companion_sh()
         elif path == "/AirflowCompanion.swift":
             self._send_companion_swift()
@@ -228,11 +307,11 @@ class _Handler(BaseHTTPRequestHandler):
         elif path in ("/install.sh", "/install"):
             self._send_install()
         elif path in ("/", "/index.html"):
-            ip = html.escape(kvm.local_ip() or "127.0.0.1")
-            body = (
-                _PAGE.replace("{{IP}}", ip)
-                     .replace("{{PORT}}", str(getattr(self.server, "airflow_port", 0)))
-                     .replace("{{LINK_PORT}}", str(getattr(self.server, "link_port", 24810)))
+            body = render_share_page(
+                kvm.local_ip() or "127.0.0.1",
+                int(getattr(self.server, "airflow_port", 0)),
+                int(getattr(self.server, "link_port", 24810)),
+                str(getattr(self.server, "link_token", "")),
             )
             self._send_html(body)
         elif path in ("/download", "/Airflow-Mac-Client.command"):
@@ -242,7 +321,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class LanShare:
-    """局域网分享服务（只读，仅提供页面与客户端脚本）。"""
+    """局域网分享服务（只读，提供 .dmg 下载与配对页面）。"""
 
     def __init__(self):
         self._httpd = None
@@ -264,8 +343,10 @@ class LanShare:
             return True, self.url()
         if kvm.local_ip() == "":
             return False, "无法获取本机局域网 IP"
-        if kvm.mac_asset_text("setup-companion.sh") is None and kvm.mac_client_text() is None:
-            return False, "未找到 Mac 客户端模板（安装包不完整）"
+        if (find_companion_dmg() is None
+                and kvm.mac_asset_text("setup-companion.sh") is None
+                and kvm.mac_client_text() is None):
+            return False, "未找到 Mac 客户端资源（安装包不完整）"
         for p in range(port, port + _MAX_TRIES):
             try:
                 httpd = ThreadingHTTPServer(("0.0.0.0", p), _Handler)

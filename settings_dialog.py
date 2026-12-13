@@ -251,6 +251,12 @@ class SettingsDialog(QDialog):
         self.natural_scroll_check = QCheckBox("滚轮自然滚动（与 Mac 触控板方向一致）")
         self.natural_scroll_check.setChecked(settings.link_natural_scroll)
 
+        self.require_stream_check = QCheckBox("仅在投屏画面连接后允许接管键鼠（防误触盲控）")
+        self.require_stream_check.setChecked(settings.link_require_stream)
+        self.require_stream_check.setToolTip(
+            "开启后，必须先从 Mac 发起隔空播放建立投屏画面，才能按热键接管 Mac 键鼠；\n"
+            "避免尚未投屏时误按切换键导致键鼠盲控 Mac。")
+
         self.keymap_combo = QComboBox()
         for label, val in LINK_KEYMAP_PRESETS:
             self.keymap_combo.addItem(label, val)
@@ -288,6 +294,10 @@ class SettingsDialog(QDialog):
         )
         self.link_status_label.setStyleSheet("color:#7dd3fc; font-size:12px;")
         self.link_status_label.setWordWrap(True)
+
+        self.link_token_label = QLabel(f"配对口令（Mac 伴侣首次配对用）：{settings.link_token}")
+        self.link_token_label.setStyleSheet("color:#a5f3fc; font-size:12px; font-weight:600;")
+        self.link_token_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
 
         companion_cmd_btn = QPushButton("复制 Mac 伴侣安装命令")
         companion_cmd_btn.setToolTip("复制一行 curl 命令，在 Mac 终端运行即可自动编译安装 Airflow Companion。")
@@ -342,11 +352,13 @@ class SettingsDialog(QDialog):
         kform.addRow("", self.link_check)
         kform.addRow("", self.link_clip_check)
         kform.addRow("", self.natural_scroll_check)
+        kform.addRow("", self.require_stream_check)
         kform.addRow("修饰键映射：", self.keymap_combo)
         kform.addRow("本机/Mac 切换键：", self.toggle_key_combo)
         kform.addRow("接管触发方式：", self.trigger_combo)
         kform.addRow("鼠标灵敏度：", self.speed_combo)
         kform.addRow("", self.link_status_label)
+        kform.addRow("", self.link_token_label)
         kform.addRow("", self.lan_check)
         kform.addRow("", lan_row)
         kform.addRow("", legacy_sep)
@@ -638,6 +650,7 @@ class SettingsDialog(QDialog):
         self.link_check.setChecked(d.link_enabled)
         self.link_clip_check.setChecked(d.link_clipboard)
         self.natural_scroll_check.setChecked(d.link_natural_scroll)
+        self.require_stream_check.setChecked(d.link_require_stream)
         self.keymap_combo.setCurrentIndex(max(0, self.keymap_combo.findData(d.link_keymap_preset)))
         self.toggle_key_combo.setCurrentIndex(max(0, self.toggle_key_combo.findData(d.link_toggle_key)))
         self.trigger_combo.setCurrentIndex(max(0, self.trigger_combo.findData(d.link_capture_trigger)))
@@ -682,6 +695,7 @@ class SettingsDialog(QDialog):
         s.link_enabled = self.link_check.isChecked()
         s.link_clipboard = self.link_clip_check.isChecked()
         s.link_natural_scroll = self.natural_scroll_check.isChecked()
+        s.link_require_stream = self.require_stream_check.isChecked()
         s.link_keymap_preset = self.keymap_combo.currentData() or "mac_physical"
         s.link_toggle_key = self.toggle_key_combo.currentData() or "F4"
         s.link_capture_trigger = self.trigger_combo.currentData() or "click_and_hotkey"

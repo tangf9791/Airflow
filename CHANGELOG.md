@@ -1,5 +1,15 @@
 # 更新日志
 
+## v3.0.0
+
+- **极速启动架构（`--onedir` + 异步初始化 + Inno Setup 安装器）**：告别 270MB 单文件每次运行解压 `%TEMP%\_MEI*` 导致的 5~10 秒卡顿，改为标准目录打包与安装器，界面首帧即时展示并由后台线程完成 Bonjour/防火墙/网卡初始化
+- **Mac 伴侣一键下载（Universal `.dmg`）+ mDNS 零配置自动发现**：`Airflow Companion`（支持 Apple Silicon + Intel）原生集成 `NWBrowser` 自动扫描同网段 Windows 主机（`_airflow-link._tcp`），提供可视化配对弹窗、6 位口令与「登录时自动启动」菜单；由 GitHub Actions CI 自动编译发布 `.dmg`，局域网分享页支持一键下载，彻底告别终端编译指令
+- **修复投屏点击/按 F4 后瞬时退回本机的焦点 Bug**：`is_window_owned_by_us` 统一识别主窗口、内嵌 `uxplay` 渲染子窗与父子句柄（并增加 350ms 切换宽限期），接管期间自动置前窗口，彻底杜绝一点击画面就触发失焦释放的问题
+- **防盲控保护（投屏流门控）**：新增设置项「仅在投屏画面连接后允许接管键鼠」（默认开启），未发起 AirPlay 投屏前按 `F4` 仅提示不误控 Mac
+- **AirPlay 发现自愈与休眠恢复**：启动 3.5 秒后台巡检 `dns-sd` AirPlay 广播、监听 Windows 休眠唤醒事件（`WM_POWERBROADCAST`）自动恢复 mDNS 广播，托盘新增「刷新 AirPlay 广播（重启 Bonjour）」
+- **全新视觉图标**：采用毛玻璃 Mac 窗口 + 无线流光概念设计（Windows `.ico`/`.png` 与 macOS `.icns` 统一视觉）
+- **工程化拆分 & 文档完善**：将 `main.py` 拆分为 `win32_hooks.py`、`runtime_ops.py` 等独立模块，新增 `docs/ARCHITECTURE.md` 与 GitHub Actions 自动测试/多端发版流水线
+
 ## v2.12.0
 
 - **修复连接弹窗「记住」重复询问**：勾选「记住为该客户端类型的默认（下次不再询问）」并选择模式后，自动关闭 `ask_on_connect`，不再每次连接重复弹窗

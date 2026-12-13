@@ -153,6 +153,7 @@ class Settings:
     link_toggle_key: str = "F4"                     # F4 | RCtrl | RAlt | ScrollLock | Pause
     link_mouse_speed: float = 1.0                   # 0.25 ~ 4.0
     link_natural_scroll: bool = True                # 与 Mac 触控板方向一致
+    link_require_stream: bool = True                # 仅在投屏画面连接后允许接管键鼠
     kvm_enabled: bool = False          # 随程序启动 Deskflow 键盘共享（旧版兼容）
     lan_share: bool = False            # 局域网分享 Mac 客户端下载页
     deskflow_path: str = ""            # Deskflow 可执行文件路径（空=自动检测/内置）

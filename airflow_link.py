@@ -4,10 +4,14 @@
 from __future__ import annotations
 
 import math
+import os
 import queue
+import shutil
 import socket
+import subprocess
 import threading
 import time
+from pathlib import Path
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
@@ -46,6 +50,9 @@ class AirflowLinkServer(QObject):
         self._last_delta_flush: float = 0.0
         self._last_remote_clip: str = ""
         self._last_sent_clip: str = ""
+        self._dns_proc: subprocess.Popen | None = None
+        self._device_name: str = "Airflow"
+        self._advertise_mdns: bool = False
 
     @property
     def running(self) -> bool:
@@ -59,10 +66,13 @@ class AirflowLinkServer(QObject):
     def peer_label(self) -> str:
         return self._peer_label
 
-    def start(self, port: int = DEFAULT_LINK_PORT, token: str = "") -> tuple[bool, str]:
+    def start(self, port: int = DEFAULT_LINK_PORT, token: str = "",
+              device_name: str = "Airflow", advertise_mdns: bool = False) -> tuple[bool, str]:
         if self._srv_sock is not None:
             return True, f"port {self.port}"
         self._token = token.strip()
+        self._device_name = (device_name or "Airflow").strip() or "Airflow"
+        self._advertise_mdns = advertise_mdns
         self._stop_event.clear()
 
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -90,9 +100,57 @@ class AirflowLinkServer(QObject):
         self._accept_thread.start()
         self._send_thread.start()
         self._ping_thread.start()
+        if advertise_mdns:
+            self._start_mdns_advertiser()
         return True, f"port {self.port}"
 
+    def _start_mdns_advertiser(self) -> None:
+        self._stop_mdns_advertiser()
+        exe = shutil.which("dns-sd.exe") or shutil.which("dns-sd")
+        if not exe:
+            sys32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "dns-sd.exe"
+            if sys32.is_file():
+                exe = str(sys32)
+        if not exe or not self.port:
+            return
+        from netutil import local_ip
+        lan_ip = local_ip()
+        host = socket.gethostname().split(".")[0] + ".local"
+        txt_args = [f"v=3", f"host={host}"]
+        if lan_ip:
+            txt_args.append(f"ip={lan_ip}")
+        try:
+            self._dns_proc = subprocess.Popen(
+                [exe, "-R", self._device_name, "_airflow-link._tcp", "local", str(self.port), *txt_args],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self._log_fn(f"airflow link: mDNS advertised _airflow-link._tcp ({self._device_name}:{self.port} ip={lan_ip})")
+        except OSError as exc:
+            self._log_fn(f"airflow link: mDNS advertise skipped ({exc})")
+
+    def _stop_mdns_advertiser(self) -> None:
+        proc = self._dns_proc
+        self._dns_proc = None
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.0)
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+    def restart_mdns_advertiser(self, device_name: str | None = None) -> None:
+        if device_name:
+            self._device_name = device_name.strip() or self._device_name
+        if self.running and self._advertise_mdns:
+            self._start_mdns_advertiser()
+
     def stop(self) -> None:
+        self._stop_mdns_advertiser()
         self._stop_event.set()
         self._out_q.put(None)
         with self._lock:

@@ -14,3 +14,4 @@ uxplay_src/
 *.log
 *.png
 !app_icon.png
+!mac/AppIcon.png

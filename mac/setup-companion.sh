@@ -56,11 +56,15 @@ cat > "$PLIST_PATH" <<EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>2.11.0</string>
+  <string>3.0.0</string>
   <key>LSUIElement</key>
   <true/>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_airflow-link._tcp</string>
+  </array>
   <key>NSLocalNetworkUsageDescription</key>
-  <string>Airflow Companion needs local network access to connect to Airflow on your Windows PC.</string>
+  <string>Airflow Companion needs local network access to discover and connect to Airflow on your Windows PC.</string>
 </dict>
 </plist>
 EOF
