@@ -1135,6 +1135,93 @@ def test_uxplay_args_includes_nh():
     assert args[args.index("-n") + 1] == "Airflow-PC"
 
 
+def test_swift_virtual_cursor_tracking_guards():
+    swift = runtime_ops.mac_asset_text("AirflowCompanion.swift")
+    assert swift is not None
+    assert "virtualCursor" in swift
+    assert "lastInjectTime" in swift
+    assert "if leftButtonDown || rightButtonDown" in swift
+    assert "handleMainEvent" in swift
+    assert "CGWarpMouseCursorPosition" not in swift
+
+
+def test_is_tcp_port_listening_and_loopback_ip_ignored(monkeypatch):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    try:
+        assert runtime_ops.is_tcp_port_listening(port, pid=os.getpid()) is True
+    finally:
+        srv.close()
+    assert runtime_ops.is_tcp_port_listening(port) is False
+
+    _qapp()
+    monkeypatch.setattr(airflow_main, "log", lambda _m: None)
+    monkeypatch.setattr(airflow_main, "save_settings", lambda _s: None)
+    s = config.Settings(
+        last_client_ip="192.168.10.241",
+        connect_sound=False,
+        tray_enabled=False,
+        status_overlay=False,
+        link_enabled=False,
+    )
+    win = airflow_main.ReceiverWindow(s, no_uxplay=True)
+    try:
+        class FakeProc:
+            def __init__(self, text: str):
+                self._data = text.encode("utf-8")
+
+            def readAllStandardOutput(self):
+                return self._data
+
+        win._on_uxplay_output(FakeProc("Remote: 127.0.0.1\nConnection closed on socket 100"))
+        assert win._settings.last_client_ip == "192.168.10.241"
+    finally:
+        win._shutting_down = True
+        win._link.stop()
+        win._overlay.close()
+        win.close()
+
+
+def test_mouse_hook_fg_cache(monkeypatch):
+    import ctypes
+    import win32_hooks
+
+    calls = {"fg": 0, "anc": 0}
+
+    class _FakeUser32:
+        def GetForegroundWindow(self):
+            calls["fg"] += 1
+            return 556
+
+        def GetAncestor(self, hwnd, _ga):
+            calls["anc"] += 1
+            return 555 if hwnd == 556 else 0
+
+        def GetWindowThreadProcessId(self, hwnd, pid_ptr):
+            return 1
+
+    monkeypatch.setattr(win32_hooks, "user32", _FakeUser32())
+    mh = win32_hooks.GlobalMouseHook(
+        555,
+        dialog_check=lambda: False,
+        capture_active_fn=lambda: False,
+        uxplay_pid_fn=lambda: 0,
+        video_rect_fn=lambda: (0, 0, 1920, 1080),
+        link_server=None,
+        anchor_fn=lambda: (0, 0),
+        click_capture_fn=lambda: False,
+        enter_capture_callback=lambda: None,
+    )
+    assert mh._is_foreground_ours() is True
+    assert mh._is_foreground_ours() is True
+    assert mh._is_foreground_ours() is True
+    assert calls["fg"] == 3
+    assert calls["anc"] == 1
+
+
+
 
 
 

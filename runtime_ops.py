@@ -511,6 +511,36 @@ def choose_uxplay_ports(prefer_legacy: bool = True, start_base: int = 17100) -> 
     }
 
 
+def is_tcp_port_listening(port: int, pid: int = 0) -> bool:
+    """零连接扰动探测本机 TCP 端口是否已处于 LISTENING（避免 127.0.0.1 探针干扰 uxplay）。"""
+    if not port or int(port) <= 0:
+        return False
+    suffix = f":{int(port)}"
+    target_pid = str(int(pid)) if pid and int(pid) > 0 else ""
+    try:
+        res = subprocess.run(
+            ["netstat", "-ano", "-p", "tcp"],
+            capture_output=True, text=True, timeout=4,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if res.returncode == 0 and res.stdout:
+            for line in res.stdout.splitlines():
+                parts = line.split()
+                if len(parts) < 5 or parts[0].upper() != "TCP":
+                    continue
+                if not parts[1].endswith(suffix):
+                    continue
+                if parts[3].upper() not in ("LISTENING", "侦听", "正在侦听"):
+                    continue
+                if target_pid and parts[-1] != target_pid:
+                    continue
+                return True
+            return False
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return not can_bind_port(int(port), "tcp")
+
+
 def tcp_port_reachable(port: int, host: str = "127.0.0.1", timeout: float = 0.6) -> bool:
     """探测本机 TCP 控制端口是否已真正开始监听并接受连接。"""
     if not port or int(port) <= 0:
@@ -674,6 +704,7 @@ def run_health_check(
     uxplay_running: bool,
     uxplay_ready: bool,
     lan_ip: str = "",
+    uxplay_pid: int = 0,
 ) -> dict:
     """端到端自检：AirPlay 引擎端口监听、Bonjour 服务/广播、防火墙规则、物理网卡与组播冲突。"""
     if not lan_ip:
@@ -689,7 +720,7 @@ def run_health_check(
     elif not uxplay_ready:
         engine = "starting"
     else:
-        port_ok = True if control_port <= 0 else tcp_port_reachable(control_port)
+        port_ok = True if control_port <= 0 else is_tcp_port_listening(control_port, pid=uxplay_pid)
         engine = "ok" if port_ok else "warn"
 
     b_state = _bonjour_state()

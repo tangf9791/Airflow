@@ -2,6 +2,7 @@
 
 ## v3.1.0
 
+- **零丢包虚拟光标追踪（根治 GoodNotes 等绘图场景掉笔画/跳点）**：`Airflow Companion` 在按住拖拽/绘制期间改用软件内部追踪的 `virtualCursor` 累加相对位移并批量顺序投递至主线程，彻底消除 macOS WindowServer 异步延迟导致旧坐标覆盖新位移的丢包问题；同时为 Windows 低层鼠标钩子增加前台句柄缓存、`SetCursorPos` 回读校准、333Hz/IPTOS_LOWDELAY 发送节拍与 `netstat` 零连接干扰健康探测（不再写入 `127.0.0.1`），并修复就绪态过早变绿闪烁问题
 - **端到端实时健康面板与真实就绪检测（告别“假就绪”与黑屏/失联盲猜）**：等待主界面升级为实时自检仪表盘，展示 `AirPlay 引擎`、`Bonjour 广播`、`网络与防火墙`、`Mac 伴侣` 4 项健康状态；只有等 `uxplay` 打印 `Initialized server socket(s)` 且持久化 `GST_REGISTRY`（修复重装后 32 秒冷启动无感知卡顿）后才进入“已就绪”，并定期/按需核验控制端口连通性、`_airplay._tcp` + `_raop._tcp` 注册与虚拟网卡组播路由冲突（如代理 TUN 抢占 `224.0.0.0/4`）
 - **Mac 伴侣反向 AirPlay 可见性回传**：`Airflow Companion` 通过 `NWBrowser` 扫描 macOS 真实可见的 `_airplay._tcp` 列表并回传 Windows 端，直接在主界面提示“Mac 已实时发现 ✓”或“Mac 暂未发现（组播/网段异常）”
 - **精细端口避让与去后缀广播**：`choose_uxplay_ports()` 仅替换被 Hyper-V / WSL 保留的单端口（如仅把 TCP `7100 → 17100`，继续保留标准 `7000/7001` 控制端口），并默认传入 `-nh` 取消 `@主机名` 后缀

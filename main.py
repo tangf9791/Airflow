@@ -565,6 +565,7 @@ class ReceiverWindow(QWidget):
         pills = {
             "ok": (tr("已就绪", "Ready"), "#064e3b", "#6ee7b7", "#059669"),
             "starting": (tr("初始化中", "Starting"), "#1e3a8a", "#93c5fd", "#2563eb"),
+            "verifying": (tr("体检中", "Verifying"), "#1e3a8a", "#93c5fd", "#2563eb"),
             "warn": (tr("存在告警", "Attention"), "#78350f", "#fcd34d", "#d97706"),
             "error": (tr("需要处理", "Issue"), "#7f1d1d", "#fca5a5", "#dc2626"),
         }
@@ -717,6 +718,8 @@ class ReceiverWindow(QWidget):
             overall = "error"
         elif "starting" in states:
             overall = "starting"
+        elif self._uxplay_ready and not h and not self._no_uxplay:
+            overall = "verifying"
         elif "warn" in states:
             overall = "warn"
         else:
@@ -759,10 +762,13 @@ class ReceiverWindow(QWidget):
         ux_exe = resolve_uxplay()
         ux_running = self._proc is not None and self._proc.state() != QProcess.ProcessState.NotRunning
         ux_ready = self._uxplay_ready
+        ux_pid = self._uxplay_pid()
         lan_ip = local_ip()
 
         worker = _FuncWorker(
-            lambda: run_health_check(name, ctrl, ux_exe, ux_running, ux_ready, lan_ip=lan_ip)
+            lambda: run_health_check(
+                name, ctrl, ux_exe, ux_running, ux_ready, lan_ip=lan_ip, uxplay_pid=ux_pid,
+            )
         )
         self._bg_workers.add(worker)
 
@@ -1188,6 +1194,9 @@ class ReceiverWindow(QWidget):
             user32.ClientToScreen(hwnd, ctypes.byref(pt))
             self._capture_anchor = (pt.x, pt.y)
             user32.SetCursorPos(pt.x, pt.y)
+            actual = wintypes.POINT()
+            if user32.GetCursorPos(ctypes.byref(actual)):
+                self._capture_anchor = (actual.x, actual.y)
             _CURSOR_HIDER.hide()
         else:
             self._capture_exited_at = time.monotonic()
@@ -1717,7 +1726,10 @@ class ReceiverWindow(QWidget):
             self._settings.last_client_mac = evt["mac"]
             save_settings(self._settings)
             log(f"client mac: {evt['mac']}")
-        if evt["ip"] and evt["ip"] != self._settings.last_client_ip:
+        if (evt["ip"]
+                and not evt["ip"].startswith("127.")
+                and evt["ip"] != "::1"
+                and evt["ip"] != self._settings.last_client_ip):
             self._settings.last_client_ip = evt["ip"]
             save_settings(self._settings)
             log(f"client address: {evt['ip']}")

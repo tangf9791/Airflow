@@ -57,6 +57,8 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var lastClickTime: TimeInterval = 0
     private var lastClickPoint: CGPoint = .zero
     private var clickCount: Int64 = 1
+    private var virtualCursor: CGPoint?
+    private var lastInjectTime: CFAbsoluteTime = 0
 
     private var pasteboardTimer: Timer?
     private var axPollTimer: Timer?
@@ -749,10 +751,20 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             guard let self = self, let conn = conn, self.connection === conn else { return }
             if let data = data, !data.isEmpty {
                 self.recvBuffer.append(data)
+                var mainBatch: [[String: Any]] = []
                 while let nl = self.recvBuffer.firstIndex(of: 0x0A) {
                     let line = self.recvBuffer.subdata(in: self.recvBuffer.startIndex..<nl)
                     self.recvBuffer.removeSubrange(self.recvBuffer.startIndex...nl)
-                    self.handleLine(line)
+                    if let obj = self.handleNetworkLine(line) {
+                        mainBatch.append(obj)
+                    }
+                }
+                if !mainBatch.isEmpty {
+                    DispatchQueue.main.async {
+                        for obj in mainBatch {
+                            self.handleMainEvent(obj)
+                        }
+                    }
                 }
             }
             if isComplete || error != nil {
@@ -766,11 +778,11 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
     }
 
-    private func handleLine(_ line: Data) {
+    private func handleNetworkLine(_ line: Data) -> [String: Any]? {
         guard !line.isEmpty,
               let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
               let type = obj["type"] as? String else {
-            return
+            return nil
         }
         switch type {
         case "welcome":
@@ -781,6 +793,7 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             if !AXIsProcessTrusted() {
                 DispatchQueue.main.async { self.promptReauthorizeAccessibilityIfNeeded() }
             }
+            return nil
         case "error":
             let reason = (obj["reason"] as? String) ?? "unknown"
             writeLog("server error: \(reason)")
@@ -789,43 +802,53 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
                 : t("服务端拒绝：\(reason)", "Server rejected: \(reason)")
             isConnected = false
             updateStatusUI()
+            return nil
         case "ping":
             if let ts = obj["ts"] {
                 sendJSON(["type": "pong", "ts": ts])
             }
+            return nil
+        default:
+            return obj
+        }
+    }
+
+    private func handleMainEvent(_ obj: [String: Any]) {
+        guard let type = obj["type"] as? String else { return }
+        switch type {
         case "mouse_delta":
             let dx = (obj["dx"] as? NSNumber)?.doubleValue ?? 0
             let dy = (obj["dy"] as? NSNumber)?.doubleValue ?? 0
             if dx != 0 || dy != 0 {
-                DispatchQueue.main.async { self.injectMouseDelta(dx: dx, dy: dy) }
+                injectMouseDelta(dx: dx, dy: dy)
             }
         case "mouse_move":
             if let nx = obj["x"] as? Double, let ny = obj["y"] as? Double {
-                DispatchQueue.main.async { self.injectMouseMove(nx: nx, ny: ny) }
+                injectMouseMove(nx: nx, ny: ny)
             }
         case "mouse_btn":
             if let btn = obj["btn"] as? String,
                let down = obj["down"] as? Bool {
                 let nx = (obj["x"] as? NSNumber)?.doubleValue
                 let ny = (obj["y"] as? NSNumber)?.doubleValue
-                DispatchQueue.main.async { self.injectMouseButton(btn: btn, down: down, nx: nx, ny: ny) }
+                injectMouseButton(btn: btn, down: down, nx: nx, ny: ny)
             }
         case "mouse_scroll":
             let dx = Int32((obj["dx"] as? NSNumber)?.intValue ?? 0)
             let dy = Int32((obj["dy"] as? NSNumber)?.intValue ?? 0)
-            DispatchQueue.main.async { self.injectScroll(dx: dx, dy: dy) }
+            injectScroll(dx: dx, dy: dy)
         case "key":
             if let code = (obj["code"] as? NSNumber)?.uint16Value,
                let down = obj["down"] as? Bool {
                 let mods = obj["mods"] as? [String] ?? []
-                DispatchQueue.main.async { self.injectKey(code: code, down: down, mods: mods) }
+                injectKey(code: code, down: down, mods: mods)
             }
         case "clipboard":
             if let text = obj["text"] as? String, !text.isEmpty {
-                DispatchQueue.main.async { self.applyRemoteClipboard(text) }
+                applyRemoteClipboard(text)
             }
         case "release_all":
-            DispatchQueue.main.async { self.releaseAllInputs() }
+            releaseAllInputs()
         default:
             break
         }
@@ -869,7 +892,8 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     private func releaseAllInputs() {
-        let pt = currentCursorLocation()
+        let pt = virtualCursor ?? currentCursorLocation()
+        virtualCursor = nil
         var hadAny = !pressedKeycodes.isEmpty || leftButtonDown || rightButtonDown
         if leftButtonDown {
             leftButtonDown = false
@@ -946,8 +970,27 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     private func injectMouseDelta(dx: Double, dy: Double) {
-        let cur = currentCursorLocation()
-        let next = clampToDisplays(CGPoint(x: cur.x + dx, y: cur.y + dy))
+        let now = CFAbsoluteTimeGetCurrent()
+        let base: CGPoint
+        if let v = virtualCursor {
+            if leftButtonDown || rightButtonDown {
+                // Keep exact virtual position during drags/drawing so WindowServer lag never drops strokes.
+                base = v
+            } else if now - lastInjectTime > 0.12 {
+                base = currentCursorLocation()
+            } else if now - lastInjectTime > 0.035 {
+                let sysPt = currentCursorLocation()
+                base = hypot(sysPt.x - v.x, sysPt.y - v.y) > 45.0 ? sysPt : v
+            } else {
+                base = v
+            }
+        } else {
+            base = currentCursorLocation()
+        }
+
+        let next = clampToDisplays(CGPoint(x: base.x + dx, y: base.y + dy))
+        virtualCursor = next
+        lastInjectTime = now
         let evType: CGEventType
         let button: CGMouseButton
         if leftButtonDown {
@@ -969,6 +1012,8 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     private func injectMouseMove(nx: Double, ny: Double) {
         let pt = mappedPoint(nx: nx, ny: ny)
+        virtualCursor = pt
+        lastInjectTime = CFAbsoluteTimeGetCurrent()
         let evType: CGEventType
         let button: CGMouseButton
         if leftButtonDown {
@@ -987,12 +1032,17 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     private func injectMouseButton(btn: String, down: Bool, nx: Double?, ny: Double?) {
+        let now = CFAbsoluteTimeGetCurrent()
         let pt: CGPoint
         if let nx = nx, let ny = ny {
             pt = mappedPoint(nx: nx, ny: ny)
+        } else if let v = virtualCursor, (leftButtonDown || rightButtonDown || (now - lastInjectTime) <= 0.15) {
+            pt = v
         } else {
             pt = currentCursorLocation()
         }
+        virtualCursor = pt
+        lastInjectTime = now
 
         let button: CGMouseButton
         let evType: CGEventType

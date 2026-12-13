@@ -228,7 +228,7 @@ class AirflowLinkServer(QObject):
         with self._delta_lock:
             self._pending_dx += float(dx)
             self._pending_dy += float(dy)
-            if time.monotonic() - self._last_delta_flush >= 0.004:
+            if time.monotonic() - self._last_delta_flush >= 0.003:
                 flush_now = True
         if flush_now:
             self._flush_delta()
@@ -306,7 +306,7 @@ class AirflowLinkServer(QObject):
 
     def _sender_loop(self) -> None:
         while not self._stop_event.is_set():
-            timeout = 0.004 if self._connected else 0.5
+            timeout = 0.003 if self._connected else 0.5
             try:
                 raw = self._out_q.get(timeout=timeout)
             except queue.Empty:
@@ -355,6 +355,11 @@ class AirflowLinkServer(QObject):
                 break
             try:
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                if hasattr(socket, "IP_TOS"):
+                    try:
+                        conn.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0x10)
+                    except OSError:
+                        pass
                 conn.settimeout(1.0)
             except OSError:
                 conn.close()

@@ -466,6 +466,7 @@ class GlobalHotkeyHook:
     def install(self) -> bool:
         if self._handle:
             return True
+        self._cached_fg_hwnd = 0
         self._handle = user32.SetWindowsHookExW(
             WH_KEYBOARD_LL, self._proc, kernel32.GetModuleHandleW(None), 0
         )
@@ -504,11 +505,14 @@ class GlobalMouseHook:
         self._log_fn = log_fn or (lambda _m: None)
         self._held_buttons: set[str] = set()
         self._swallow_click_up = False
+        self._cached_fg_hwnd: int = 0
+        self._cached_fg_ours: bool = False
         self._handle = None
         self._proc = _LowLevelHookProc(self._callback)
 
     def release_all_buttons(self) -> None:
         """退出接管或窗口关闭时释放所有仍按住的鼠标键。"""
+        self._cached_fg_hwnd = 0
         if not self._held_buttons:
             return
         buttons = list(self._held_buttons)
@@ -517,9 +521,13 @@ class GlobalMouseHook:
             self._link.send_mouse_button_rel(btn, False)
 
     def _is_foreground_ours(self) -> bool:
-        return is_window_owned_by_us(
-            user32.GetForegroundWindow(), self._target_hwnd, self._uxplay_pid_fn()
-        )
+        fg = user32.GetForegroundWindow()
+        if fg and fg == self._cached_fg_hwnd:
+            return self._cached_fg_ours
+        ours = is_window_owned_by_us(fg, self._target_hwnd, self._uxplay_pid_fn())
+        self._cached_fg_hwnd = int(fg) if fg else 0
+        self._cached_fg_ours = ours
+        return ours
 
     def _callback(self, n_code, w_param, l_param):
         if n_code == 0 and not self._dialog_check() and self._is_foreground_ours():
@@ -581,6 +589,7 @@ class GlobalMouseHook:
     def install(self) -> bool:
         if self._handle:
             return True
+        self._cached_fg_hwnd = 0
         self._handle = user32.SetWindowsHookExW(
             WH_MOUSE_LL, self._proc, kernel32.GetModuleHandleW(None), 0
         )
