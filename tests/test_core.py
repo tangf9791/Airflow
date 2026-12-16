@@ -775,7 +775,7 @@ def test_mac_companion_v300_autodiscovery_and_guards():
     sh = runtime_ops.mac_asset_text("setup-companion.sh")
     assert sh is not None
     assert "NSBonjourServices" in sh
-    assert "3.1.0" in sh
+    assert "3.1.1" in sh
 
 
 def test_runtime_ops_onedir_and_mdns_helpers(tmp_path, monkeypatch):
@@ -791,7 +791,7 @@ def test_runtime_ops_onedir_and_mdns_helpers(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "executable", str(app_dir / "Airflow.exe"), raising=False)
     monkeypatch.setattr(sys, "_MEIPASS", str(internal), raising=False)
-    assert runtime_ops.ensure_uxplay_runtime("3.1.0") == ux_exe
+    assert runtime_ops.ensure_uxplay_runtime("3.1.1") == ux_exe
     assert runtime_ops.resolve_uxplay() == ux_exe
 
 
@@ -1018,7 +1018,7 @@ def test_swift_v310_bilingual_and_guards():
     swift = runtime_ops.mac_asset_text("AirflowCompanion.swift")
     assert swift is not None
     assert "Locale.preferredLanguages" in swift
-    assert "launched v3.1.0" in swift
+    assert "launched v3.1.1" in swift
     assert "release_all" in swift
     assert "releaseAllInputs" in swift
     assert "axTrusted" in swift
@@ -1031,7 +1031,7 @@ def test_choose_uxplay_ports_surgical_relocation(monkeypatch):
     legacy = runtime_ops.choose_uxplay_ports(prefer_legacy=True)
     assert legacy["mode"] == "legacy"
     assert legacy["args"] == ["-p"]
-    assert legacy["control_port"] == 7001
+    assert legacy["control_port"] == 7000
     assert legacy["relocated"] == []
 
     def _only_7100_blocked(port: int, proto: str = "tcp") -> bool:
@@ -1219,6 +1219,36 @@ def test_mouse_hook_fg_cache(monkeypatch):
     assert mh._is_foreground_ours() is True
     assert calls["fg"] == 3
     assert calls["anc"] == 1
+
+
+def test_bonjour_query_info_parses_1067_crash(monkeypatch):
+    sample = """
+SERVICE_NAME: Bonjour Service
+        TYPE               : 10  WIN32_OWN_PROCESS
+        STATE              : 1  STOPPED
+        WIN32_EXIT_CODE    : 1067  (0x42b)
+        SERVICE_EXIT_CODE  : 0  (0x0)
+"""
+    monkeypatch.setattr(
+        runtime_ops.subprocess,
+        "run",
+        lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout=sample),
+    )
+    info = runtime_ops._bonjour_query_info()
+    assert info == {"state": "STOPPED", "win32_exit_code": 1067}
+
+
+def test_find_listening_tcp_port_multi():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    try:
+        assert runtime_ops.find_listening_tcp_port((1, port, 2), pid=os.getpid()) == port
+    finally:
+        srv.close()
+    assert runtime_ops.find_listening_tcp_port((1, port, 2)) == 0
+
 
 
 

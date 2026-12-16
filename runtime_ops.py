@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import plistlib
 import re
@@ -10,6 +11,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -157,8 +159,8 @@ def ensure_link_firewall_rule(exe: Path, log_fn=None) -> None:
         log(f"firewall: Airflow Link 调用失败 {exc}")
 
 
-def _bonjour_state() -> str:
-    """查询 Bonjour Service 状态：MISSING | RUNNING | STOP_PENDING | START_PENDING | STOPPED | UNKNOWN。"""
+def _bonjour_query_info() -> dict:
+    """查询 Bonjour Service 状态与退出码（识别 1067 秒崩）。"""
     try:
         res = subprocess.run(
             ["sc", "query", "Bonjour Service"],
@@ -166,14 +168,32 @@ def _bonjour_state() -> str:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError):
-        return "UNKNOWN"
+        return {"state": "UNKNOWN", "win32_exit_code": 0}
     if res.returncode != 0:
-        return "MISSING"
-    out = (res.stdout or "").upper()
-    for state in ("STOP_PENDING", "START_PENDING", "RUNNING", "STOPPED"):
-        if state in out:
-            return state
-    return "UNKNOWN"
+        return {"state": "MISSING", "win32_exit_code": 0}
+    out = res.stdout or ""
+    up = out.upper()
+    state = "UNKNOWN"
+    for cand in ("STOP_PENDING", "START_PENDING", "RUNNING", "STOPPED"):
+        if cand in up:
+            state = cand
+            break
+    mo = re.search(r"WIN32_EXIT_CODE\s*:\s*(\d+)", up)
+    exit_code = int(mo.group(1)) if mo else 0
+    return {"state": state, "win32_exit_code": exit_code}
+
+
+def _bonjour_state() -> str:
+    """查询 Bonjour Service 状态：MISSING | RUNNING | STOP_PENDING | START_PENDING | STOPPED | UNKNOWN。"""
+    return _bonjour_query_info()["state"]
+
+
+def _sleep_step(secs: float, process_qt_events: bool) -> None:
+    if process_qt_events:
+        app = QApplication.instance()
+        if app is not None:
+            app.processEvents()
+    time.sleep(secs)
 
 
 def _wait_bonjour_running(timeout: float = 12.0, process_qt_events: bool = True) -> bool:
@@ -182,61 +202,179 @@ def _wait_bonjour_running(timeout: float = 12.0, process_qt_events: bool = True)
     while time.monotonic() < deadline:
         if _bonjour_state() == "RUNNING":
             return True
-        if process_qt_events:
-            app = QApplication.instance()
-            if app is not None:
-                app.processEvents()
-        time.sleep(0.4)
+        _sleep_step(0.4, process_qt_events)
     return _bonjour_state() == "RUNNING"
 
 
-def restart_bonjour(log_fn=None, process_qt_events: bool = True) -> bool:
-    """重启 Bonjour 服务（需管理员），清除 IP 变化后残留的 mDNS 注册并等待就绪。"""
+def _wait_bonjour_stable(timeout: float = 12.0, settle: float = 2.2,
+                         process_qt_events: bool = True) -> tuple[bool, dict]:
+    """等待 Bonjour Service 运行并在 settle 观察期内未秒崩（防止 0xc0000409/1067 假阳性）。"""
+    deadline = time.monotonic() + timeout
+    info = _bonjour_query_info()
+    while info["state"] != "RUNNING" and time.monotonic() < deadline:
+        _sleep_step(0.4, process_qt_events)
+        info = _bonjour_query_info()
+    if info["state"] != "RUNNING":
+        return False, info
+    settle_end = time.monotonic() + settle
+    while time.monotonic() < settle_end:
+        _sleep_step(0.35, process_qt_events)
+        info = _bonjour_query_info()
+        if info["state"] != "RUNNING":
+            return False, info
+    info = _bonjour_query_info()
+    return info["state"] == "RUNNING", info
+
+
+_REPAIR_BONJOUR_PS = r"""
+param([string]$OutJson)
+$ErrorActionPreference = 'SilentlyContinue'
+function Get-BonjourStatus {
+    $raw = (sc.exe query "Bonjour Service" 2>&1 | Out-String)
+    $st = 'UNKNOWN'
+    foreach ($s in @('STOP_PENDING','START_PENDING','RUNNING','STOPPED')) {
+        if ($raw.ToUpper().Contains($s)) { $st = $s; break }
+    }
+    $code = 0
+    if ($raw -match 'WIN32_EXIT_CODE\s*:\s*(\d+)') { $code = [int]$matches[1] }
+    return @{ state = $st; exit_code = $code }
+}
+net stop "Bonjour Service" /y | Out-Null
+taskkill /IM mDNSResponder.exe /F | Out-Null
+Start-Sleep -Milliseconds 300
+sc.exe start "Bonjour Service" | Out-Null
+Start-Sleep -Milliseconds 2500
+$info = Get-BonjourStatus
+$crashed1067 = ($info.state -ne 'RUNNING' -and $info.exit_code -eq 1067)
+$disabled = @()
+if ($info.state -ne 'RUNNING') {
+    $adapters = Get-NetAdapter | Where-Object {
+        $_.Status -eq 'Up' -and (($_.Name + ' ' + $_.InterfaceDescription) -match 'clash|mihomo|meta tunnel|wintun')
+    }
+    foreach ($a in $adapters) {
+        $b = Get-NetAdapterBinding -Name $a.Name -ComponentID ms_tcpip6
+        if ($b -and $b.Enabled) {
+            Disable-NetAdapterBinding -Name $a.Name -ComponentID ms_tcpip6 -Confirm:$false | Out-Null
+            $disabled += $a.Name
+        }
+    }
+    if ($disabled.Count -gt 0) {
+        Start-Sleep -Milliseconds 500
+        taskkill /IM mDNSResponder.exe /F | Out-Null
+        sc.exe start "Bonjour Service" | Out-Null
+        Start-Sleep -Milliseconds 2600
+        $info = Get-BonjourStatus
+        if ($info.state -ne 'RUNNING' -and $info.exit_code -eq 1067) { $crashed1067 = $true }
+    }
+}
+$payload = [ordered]@{
+    ok = ($info.state -eq 'RUNNING')
+    state = $info.state
+    exit_code = $info.exit_code
+    disabled_tun_ipv6 = @($disabled)
+    crashed_1067 = $crashed1067
+}
+$payload | ConvertTo-Json -Compress | Set-Content -Path $OutJson -Encoding UTF8
+"""
+
+
+def repair_bonjour(log_fn=None, process_qt_events: bool = True) -> dict:
+    """提权修复 Bonjour 服务：重启后持续观测是否秒崩（1067），若由虚拟 TUN IPv6 触发则关闭虚拟网卡 IPv6 后重拉。"""
     log = log_fn or (lambda _m: None)
-    log("bonjour: 重启服务以刷新 mDNS 注册")
+    log("bonjour: 启动诊断与自动修复")
+    tmp = Path(tempfile.gettempdir())
+    script_file = tmp / "airflow_bonjour_repair.ps1"
+    result_file = tmp / "airflow_bonjour_repair.json"
+    try:
+        result_file.unlink(missing_ok=True)
+    except OSError:
+        pass
+    try:
+        script_file.write_text(_REPAIR_BONJOUR_PS, encoding="utf-8-sig")
+    except OSError as exc:
+        log(f"bonjour: 写入修复脚本失败 {exc}")
+        info = _bonjour_query_info()
+        return {"ok": False, "state": info["state"], "exit_code": info["win32_exit_code"], "disabled_tun_ipv6": [], "crashed_1067": False}
+
     try:
         rc = shell32.ShellExecuteW(
-            None, "runas", "cmd.exe",
-            '/c net stop "Bonjour Service" /y & taskkill /IM mDNSResponder.exe /F >nul 2>&1 & net start "Bonjour Service"',
+            None, "runas", "powershell.exe",
+            f'-NoProfile -ExecutionPolicy Bypass -File "{script_file}" -OutJson "{result_file}"',
             None, 0,
         )
         if not rc or int(rc) <= 32:
-            log(f"bonjour: 重启授权失败 rc={rc}")
-            return False
+            log(f"bonjour: 修复授权失败 rc={rc}")
+            info = _bonjour_query_info()
+            return {
+                "ok": False, "state": info["state"], "exit_code": info["win32_exit_code"],
+                "disabled_tun_ipv6": [], "crashed_1067": False, "uac_cancelled": True,
+            }
     except OSError as exc:
-        log(f"bonjour: 重启失败 {exc}")
-        return False
-    ok = _wait_bonjour_running(15.0, process_qt_events=process_qt_events)
-    log(f"bonjour: 重启后状态={_bonjour_state()} (ok={ok})")
-    return ok
+        log(f"bonjour: 修复调用失败 {exc}")
+        info = _bonjour_query_info()
+        return {"ok": False, "state": info["state"], "exit_code": info["win32_exit_code"], "disabled_tun_ipv6": [], "crashed_1067": False}
+
+    deadline = time.monotonic() + 20.0
+    parsed: dict | None = None
+    while time.monotonic() < deadline:
+        if result_file.is_file() and result_file.stat().st_size > 2:
+            time.sleep(0.15)
+            try:
+                parsed = json.loads(result_file.read_text(encoding="utf-8-sig", errors="replace"))
+                if isinstance(parsed, dict):
+                    break
+            except (OSError, ValueError):
+                parsed = None
+        _sleep_step(0.35, process_qt_events)
+
+    if not isinstance(parsed, dict):
+        stable, info = _wait_bonjour_stable(timeout=4.0, settle=2.0, process_qt_events=process_qt_events)
+        parsed = {
+            "ok": stable,
+            "state": info["state"],
+            "exit_code": info["win32_exit_code"],
+            "disabled_tun_ipv6": [],
+            "crashed_1067": (not stable and info["win32_exit_code"] == 1067),
+        }
+    else:
+        # 即使脚本刚写完 JSON，再稳妥复核一次实际系统服务状态
+        info = _bonjour_query_info()
+        parsed["state"] = info["state"]
+        parsed["exit_code"] = info["win32_exit_code"]
+        parsed["ok"] = info["state"] == "RUNNING"
+        if not parsed["ok"] and info["win32_exit_code"] == 1067:
+            parsed["crashed_1067"] = True
+
+    log(
+        f"bonjour: 修复结果 ok={parsed['ok']} state={parsed['state']} "
+        f"exit={parsed['exit_code']} disabled_tun_ipv6={parsed.get('disabled_tun_ipv6')}"
+    )
+    return parsed
+
+
+def restart_bonjour(log_fn=None, process_qt_events: bool = True) -> bool:
+    """重启/修复 Bonjour 服务并等待稳定运行。"""
+    return bool(repair_bonjour(log_fn=log_fn, process_qt_events=process_qt_events).get("ok"))
 
 
 def ensure_bonjour_running(log_fn=None, process_qt_events: bool = True) -> bool:
-    """Bonjour 服务若存在但未运行，尝试启动并等待其进入 RUNNING。"""
+    """Bonjour 服务若存在但未运行，尝试启动并验证没有立即崩溃（1067）。"""
     log = log_fn or (lambda _m: None)
-    state = _bonjour_state()
+    info = _bonjour_query_info()
+    state = info["state"]
     if state == "RUNNING":
         return True
     if state == "MISSING":
         return False
     if state in ("START_PENDING", "STOP_PENDING"):
         log(f"bonjour: 当前状态 {state}，等待过渡完成")
-        if _wait_bonjour_running(6.0, process_qt_events=process_qt_events):
+        ok, info = _wait_bonjour_stable(timeout=6.0, settle=1.5, process_qt_events=process_qt_events)
+        if ok:
             return True
-        state = _bonjour_state()
-    log(f"bonjour: 服务未运行（{state}），尝试启动")
+        state = info["state"]
+    log(f"bonjour: 服务未运行（{state}, exit={info['win32_exit_code']}），尝试启动")
     if state == "STOP_PENDING":
-        try:
-            rc = shell32.ShellExecuteW(
-                None, "runas", "cmd.exe",
-                '/c taskkill /IM mDNSResponder.exe /F >nul 2>&1 & sc start "Bonjour Service"',
-                None, 0,
-            )
-            if rc and int(rc) > 32:
-                return _wait_bonjour_running(10.0, process_qt_events=process_qt_events)
-        except OSError as exc:
-            log(f"bonjour: 强启失败 {exc}")
-        return False
+        return repair_bonjour(log_fn=log, process_qt_events=process_qt_events).get("ok", False)
     try:
         subprocess.run(
             ["sc", "start", "Bonjour Service"], capture_output=True, timeout=15,
@@ -244,17 +382,24 @@ def ensure_bonjour_running(log_fn=None, process_qt_events: bool = True) -> bool:
         )
     except (OSError, subprocess.SubprocessError):
         pass
-    if _wait_bonjour_running(4.0, process_qt_events=process_qt_events):
+    stable, info = _wait_bonjour_stable(timeout=4.0, settle=2.0, process_qt_events=process_qt_events)
+    if stable:
         return True
+    if info["win32_exit_code"] == 1067:
+        log("bonjour: 启动后秒崩（WIN32_EXIT_CODE=1067，常见于虚拟 TUN IPv6 冲突，请点修复）")
+        return False
     try:
         rc = shell32.ShellExecuteW(
             None, "runas", "cmd.exe", '/c sc start "Bonjour Service"', None, 0,
         )
         if rc and int(rc) > 32:
-            return _wait_bonjour_running(10.0, process_qt_events=process_qt_events)
+            stable, info = _wait_bonjour_stable(timeout=8.0, settle=2.0, process_qt_events=process_qt_events)
+            if not stable:
+                log(f"bonjour: 提权启动后仍未稳定运行 state={info['state']} exit={info['win32_exit_code']}")
+            return stable
     except OSError as exc:
         log(f"bonjour: 提权启动失败 {exc}")
-    return _bonjour_state() == "RUNNING"
+    return False
 
 
 def resolve_uxplay() -> Path | None:
@@ -474,7 +619,7 @@ def choose_uxplay_ports(prefer_legacy: bool = True, start_base: int = 17100) -> 
                     "args": ["-p"],
                     "tcp": std_tcp,
                     "udp": std_udp,
-                    "control_port": 7001,
+                    "control_port": 7000,
                     "relocated": [],
                     "mode": "legacy",
                 }
@@ -511,11 +656,12 @@ def choose_uxplay_ports(prefer_legacy: bool = True, start_base: int = 17100) -> 
     }
 
 
-def is_tcp_port_listening(port: int, pid: int = 0) -> bool:
-    """零连接扰动探测本机 TCP 端口是否已处于 LISTENING（避免 127.0.0.1 探针干扰 uxplay）。"""
-    if not port or int(port) <= 0:
-        return False
-    suffix = f":{int(port)}"
+def find_listening_tcp_port(ports: tuple[int, ...] | list[int], pid: int = 0) -> int:
+    """零连接扰动探测本机正在 LISTENING 的 TCP 控制端口（兼容 uxplay -p 监听 7000 或 7001）。"""
+    cand = [int(p) for p in ports if p and int(p) > 0]
+    if not cand:
+        return 0
+    suffixes = {f":{p}": p for p in cand}
     target_pid = str(int(pid)) if pid and int(pid) > 0 else ""
     try:
         res = subprocess.run(
@@ -524,21 +670,33 @@ def is_tcp_port_listening(port: int, pid: int = 0) -> bool:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if res.returncode == 0 and res.stdout:
+            found: set[int] = set()
             for line in res.stdout.splitlines():
                 parts = line.split()
                 if len(parts) < 5 or parts[0].upper() != "TCP":
-                    continue
-                if not parts[1].endswith(suffix):
                     continue
                 if parts[3].upper() not in ("LISTENING", "侦听", "正在侦听"):
                     continue
                 if target_pid and parts[-1] != target_pid:
                     continue
-                return True
-            return False
+                for sfx, p in suffixes.items():
+                    if parts[1].endswith(sfx):
+                        found.add(p)
+            for p in cand:
+                if p in found:
+                    return p
+            return 0
     except (OSError, subprocess.SubprocessError):
         pass
-    return not can_bind_port(int(port), "tcp")
+    for p in cand:
+        if not can_bind_port(p, "tcp"):
+            return p
+    return 0
+
+
+def is_tcp_port_listening(port: int, pid: int = 0) -> bool:
+    """零连接扰动探测本机单个 TCP 端口是否已处于 LISTENING。"""
+    return find_listening_tcp_port([port], pid=pid) > 0
 
 
 def tcp_port_reachable(port: int, host: str = "127.0.0.1", timeout: float = 0.6) -> bool:
@@ -705,8 +863,9 @@ def run_health_check(
     uxplay_ready: bool,
     lan_ip: str = "",
     uxplay_pid: int = 0,
+    tcp_ports: tuple[int, ...] = (),
 ) -> dict:
-    """端到端自检：AirPlay 引擎端口监听、Bonjour 服务/广播、防火墙规则、物理网卡与组播冲突。"""
+    """端到端自检：AirPlay 引擎端口监听、Bonjour 服务/退出码、广播注册、防火墙与组播冲突。"""
     if not lan_ip:
         try:
             from netutil import local_ip
@@ -714,16 +873,27 @@ def run_health_check(
         except Exception:  # noqa: BLE001
             lan_ip = ""
 
+    probe_ports = tuple(int(p) for p in tcp_ports if p and int(p) > 0)
+    if not probe_ports and control_port > 0:
+        probe_ports = (int(control_port),)
+
     port_ok = False
+    listening_port = 0
     if not uxplay_running:
         engine = "error"
     elif not uxplay_ready:
         engine = "starting"
+    elif not probe_ports:
+        port_ok = True
+        engine = "ok"
     else:
-        port_ok = True if control_port <= 0 else is_tcp_port_listening(control_port, pid=uxplay_pid)
+        listening_port = find_listening_tcp_port(probe_ports, pid=uxplay_pid)
+        port_ok = listening_port > 0
         engine = "ok" if port_ok else "warn"
 
-    b_state = _bonjour_state()
+    b_info = _bonjour_query_info()
+    b_state = b_info["state"]
+    b_exit = int(b_info["win32_exit_code"])
     if b_state == "RUNNING" and uxplay_ready:
         mdns = check_airplay_mdns_full(device_name, timeout=1.6)
     elif b_state != "RUNNING":
@@ -752,9 +922,11 @@ def run_health_check(
         "engine": engine,
         "uxplay_running": uxplay_running,
         "uxplay_ready": uxplay_ready,
-        "control_port": control_port,
+        "control_port": listening_port or control_port,
+        "listening_port": listening_port,
         "port_ok": port_ok,
         "bonjour_state": b_state,
+        "bonjour_exit_code": b_exit,
         "mdns": mdns,
         "firewall_ok": firewall_ok,
         "lan_ip": lan_ip,

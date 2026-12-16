@@ -94,7 +94,7 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         try? "".write(toFile: logPath, atomically: true, encoding: .utf8)
         loadConfig()
         parseCliArgs()
-        writeLog("launched v3.1.0 lang=\(isZh ? "zh" : "en") host=\(config.host) backup=\(config.backupHost ?? "") port=\(config.port) tokenLen=\(config.token.count)")
+        writeLog("launched v3.1.1 lang=\(isZh ? "zh" : "en") host=\(config.host) backup=\(config.backupHost ?? "") port=\(config.port) tokenLen=\(config.token.count)")
         setupStatusBar()
         let trusted = promptAccessibilityIfNeeded(prompt: true)
         lastReportedAxTrusted = trusted

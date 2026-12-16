@@ -52,6 +52,7 @@ from runtime_ops import (
     gstreamer_env,
     install_bonjour,
     kill_orphan_uxplay,
+    repair_bonjour,
     resolve_uxplay,
     restart_bonjour,
     run_health_check,
@@ -86,7 +87,7 @@ from win32_hooks import (
 )
 from win32_hooks import set_prevent_sleep as _win32_set_prevent_sleep
 
-APP_VERSION = "3.1.0"
+APP_VERSION = "3.1.1"
 LOG_FILE = Path(tempfile.gettempdir()) / "Airflow.log"
 _MAX_LOG_BYTES = 2 * 1024 * 1024
 
@@ -335,6 +336,8 @@ class ReceiverWindow(QWidget):
         }
         self._health: dict = {}
         self._health_checking: bool = False
+        self._repairing: bool = False
+        self._bonjour_repair_note: str = ""
         self._last_health_sig: str = ""
         self._lan = LanShare()
         self._link = AirflowLinkServer(self, log_fn=log)
@@ -600,16 +603,18 @@ class ReceiverWindow(QWidget):
             )
         elif relocated:
             rel_str = ",".join(str(p) for p in relocated)
+            listen_p = int(h.get("listening_port") or ctrl or 7000)
             eng_state = "ok"
             eng_txt = tr(
-                f"已就绪 · TCP {ctrl or 7001}（已避开保留端口 {rel_str}）",
-                f"Ready · TCP {ctrl or 7001} (avoided blocked {rel_str})",
+                f"已就绪 · TCP {listen_p}（已避开保留端口 {rel_str}）",
+                f"Ready · TCP {listen_p} (avoided blocked {rel_str})",
             )
         elif proc_running or self._uxplay_ready:
+            listen_p = int(h.get("listening_port") or ctrl or 7000)
             eng_state = "ok"
             eng_txt = tr(
-                f"已就绪 · 标准端口 TCP {ctrl or 7001}",
-                f"Ready · Standard port TCP {ctrl or 7001}",
+                f"已就绪 · 标准端口 TCP {listen_p}",
+                f"Ready · Standard port TCP {listen_p}",
             )
         else:
             eng_state = "starting"
@@ -623,13 +628,22 @@ class ReceiverWindow(QWidget):
             mac_seen = any(dev_low in n.lower() for n in mac_names)
 
         b_state = h.get("bonjour_state", "RUNNING" if self._bonjour_ok else "UNKNOWN")
+        b_exit = int(h.get("bonjour_exit_code") or 0)
         mdns = h.get("mdns") or {}
         if not self._bonjour_ok or (h and b_state != "RUNNING"):
             bon_state = "error"
-            bon_txt = tr(
-                f"Bonjour 服务异常（{b_state}）· 点「刷新广播 / 修复」",
-                f"Bonjour service {b_state} · click Refresh & Repair",
-            )
+            if self._bonjour_repair_note:
+                bon_txt = self._bonjour_repair_note
+            elif b_exit == 1067:
+                bon_txt = tr(
+                    "Bonjour 异常崩溃（错误 1067 / 0xc0000409，多因 FlClash TUN IPv6 冲突）· 点「刷新广播 / 修复」",
+                    "Bonjour crashed (1067 / 0xc0000409, often Clash TUN IPv6) · Click Refresh & Repair",
+                )
+            else:
+                bon_txt = tr(
+                    f"Bonjour 服务异常（{b_state}）· 点「刷新广播 / 修复」",
+                    f"Bonjour service {b_state} · click Refresh & Repair",
+                )
         elif not self._no_uxplay and not self._uxplay_ready:
             bon_state = "starting"
             bon_txt = tr("等待引擎端口就绪后发布 mDNS…", "Waiting for engine before advertising…")
@@ -763,11 +777,13 @@ class ReceiverWindow(QWidget):
         ux_running = self._proc is not None and self._proc.state() != QProcess.ProcessState.NotRunning
         ux_ready = self._uxplay_ready
         ux_pid = self._uxplay_pid()
+        tcp_ports = tuple(self._port_plan.get("tcp") or ())
         lan_ip = local_ip()
 
         worker = _FuncWorker(
             lambda: run_health_check(
-                name, ctrl, ux_exe, ux_running, ux_ready, lan_ip=lan_ip, uxplay_pid=ux_pid,
+                name, ctrl, ux_exe, ux_running, ux_ready,
+                lan_ip=lan_ip, uxplay_pid=ux_pid, tcp_ports=tcp_ports,
             )
         )
         self._bg_workers.add(worker)
@@ -782,6 +798,8 @@ class ReceiverWindow(QWidget):
                 return
             self._health = res
             self._bonjour_ok = res.get("bonjour_state") == "RUNNING"
+            if self._bonjour_ok and int(res.get("bonjour_exit_code") or 0) == 0:
+                self._bonjour_repair_note = ""
             mdns_ok = bool((res.get("mdns") or {}).get("ok", True))
             if self._uxplay_ready and self._bonjour_ok and not mdns_ok:
                 self._mdns_warning = tr(
@@ -791,12 +809,17 @@ class ReceiverWindow(QWidget):
             elif mdns_ok:
                 self._mdns_warning = ""
             mc = res.get("multicast") or {}
-            sig = f"{res.get('overall')}|{res.get('engine')}|{res.get('bonjour_state')}|{mdns_ok}|{mc.get('conflict')}|{res.get('firewall_ok')}"
+            sig = (
+                f"{res.get('overall')}|{res.get('engine')}|{res.get('listening_port', 0)}|"
+                f"{res.get('bonjour_state')}|{res.get('bonjour_exit_code', 0)}|"
+                f"{mdns_ok}|{mc.get('conflict')}|{res.get('firewall_ok')}"
+            )
             if sig != self._last_health_sig:
                 self._last_health_sig = sig
                 log(
                     f"health: overall={res.get('overall')} engine={res.get('engine')} "
-                    f"port_ok={res.get('port_ok')} bonjour={res.get('bonjour_state')} "
+                    f"port_ok={res.get('port_ok')} listening_port={res.get('listening_port', 0)} "
+                    f"bonjour={res.get('bonjour_state')} bonjour_exit={res.get('bonjour_exit_code', 0)} "
                     f"mdns_ok={mdns_ok} fw_ok={res.get('firewall_ok')} "
                     f"mcast_conflict={mc.get('conflict')} ({mc.get('hijacker_ip', '')})"
                 )
@@ -884,30 +907,70 @@ class ReceiverWindow(QWidget):
         self._run_health_check(force=True)
 
     def _refresh_bonjour_and_restart(self, reason: str = "tray bonjour refresh") -> None:
-        """异步重启 Bonjour 服务并重启 uxplay 与 mDNS 广播。"""
-        if self._shutting_down:
+        """异步诊断并修复 Bonjour 服务（含 1067 秒崩处理），成功后再重启 uxplay 与 mDNS 广播。"""
+        if self._shutting_down or self._repairing:
             return
+        self._repairing = True
+        self._repair_btn.setEnabled(False)
+        self._repair_btn.setText(tr("修复中…", "Repairing…"))
+        self._bonjour_repair_note = ""
         self._idle_panel.show()
         self._icon_label.show()
         self._status.show()
         self._status.setText(tr(
-            "正在刷新 Bonjour 广播与 AirPlay 服务…\n如弹出 UAC 请点「是」",
-            "Refreshing Bonjour mDNS & AirPlay service…\nClick Yes if UAC prompts",
+            "正在诊断并修复 Bonjour 广播服务（若出现 UAC 请点「是」）…",
+            "Diagnosing & repairing Bonjour mDNS service (click Yes on UAC)…",
         ))
         self._set_pill_state("starting")
-        worker = _FuncWorker(lambda: restart_bonjour(log_fn=log, process_qt_events=False))
+        worker = _FuncWorker(lambda: repair_bonjour(log_fn=log, process_qt_events=False))
         self._bg_workers.add(worker)
 
-        def _done(ok) -> None:
+        def _done(res) -> None:
             self._bg_workers.discard(worker)
             worker.wait(1000)
             worker.deleteLater()
+            self._repairing = False
+            self._repair_btn.setEnabled(True)
+            self._repair_btn.setText(tr("刷新广播 / 修复", "Refresh & Repair"))
             if self._shutting_down:
                 return
-            self._bonjour_ok = bool(ok) if isinstance(ok, bool) else False
+            info = res if isinstance(res, dict) else {"ok": bool(res), "state": "UNKNOWN", "exit_code": 0}
+            self._bonjour_ok = bool(info.get("ok"))
             self._mdns_warning = ""
-            self._link.restart_mdns_advertiser(self._settings.device_name)
-            self.restart_uxplay(reason)
+            disabled = info.get("disabled_tun_ipv6") or []
+            if self._bonjour_ok:
+                if disabled:
+                    names_str = ", ".join(str(x) for x in disabled)
+                    self._show_overlay_toast(
+                        tr(
+                            f"✓ 已修复 Bonjour 崩溃（关闭了 {names_str} IPv6，IPv4 代理正常）",
+                            f"✓ Bonjour fixed (disabled IPv6 on {names_str}; IPv4 proxy unaffected)",
+                        ),
+                        6.0,
+                    )
+                self._link.restart_mdns_advertiser(self._settings.device_name)
+                self.restart_uxplay(reason)
+                return
+
+            if info.get("uac_cancelled"):
+                self._bonjour_repair_note = tr(
+                    "未授予管理员权限 · 请再次点「刷新广播 / 修复」并在弹窗点「是」",
+                    "Administrator permission declined · Click Refresh & Repair and click Yes",
+                )
+            elif info.get("crashed_1067"):
+                self._bonjour_repair_note = tr(
+                    "Bonjour 启动即崩（1067/0xc0000409）· 请在 FlClash 设置关闭 TUN IPv6 后再点修复",
+                    "Bonjour crashed on start (1067/0xc0000409) · Disable TUN IPv6 in FlClash then retry",
+                )
+            else:
+                self._bonjour_repair_note = tr(
+                    f"Bonjour 仍未启动（{info.get('state', '?')} / 代码 {info.get('exit_code', 0)}）",
+                    f"Bonjour still stopped ({info.get('state', '?')} / code {info.get('exit_code', 0)})",
+                )
+            self._show_overlay_toast("⚠ " + self._bonjour_repair_note, 6.0)
+            self._restore_idle_status()
+            self._refresh_health_ui()
+            self._run_health_check(force=True)
 
         worker.done.connect(_done)
         worker.start()

@@ -1,5 +1,10 @@
 # 更新日志
 
+## v3.1.1
+
+- **自愈 Apple Bonjour 秒崩问题（`0xc0000409` / 退出码 `1067`）**：实机诊断显示部分代理 TUN（如 `FlClash Tunnel`）启用 IPv6 地址（`fdfe:dcba:9876::1`）时会导致 Apple `mDNSResponder.exe 3.1.0.1` 在启动 1 秒内栈崩溃退出；新版不再启动 0.4 秒即误报成功，而是在修复与拉起后持续观测 2.2 秒确认稳定运行；点击「刷新广播 / 修复」如检测到 `1067` 崩溃将自动仅关闭虚拟 TUN 网卡上的 IPv6（完全保留 IPv4 代理通道）并验证 Bonjour 恢复运行
+- **修复 `-p` 标准端口模式健康体检误报 `port_ok=False`**：`uxplay -p` 实际监听 `TCP 7000` 而非 `7001`，`find_listening_tcp_port()` 现多端口精确匹配并消除红/黄误报
+
 ## v3.1.0
 
 - **零丢包虚拟光标追踪（根治 GoodNotes 等绘图场景掉笔画/跳点）**：`Airflow Companion` 在按住拖拽/绘制期间改用软件内部追踪的 `virtualCursor` 累加相对位移并批量顺序投递至主线程，彻底消除 macOS WindowServer 异步延迟导致旧坐标覆盖新位移的丢包问题；同时为 Windows 低层鼠标钩子增加前台句柄缓存、`SetCursorPos` 回读校准、333Hz/IPTOS_LOWDELAY 发送节拍与 `netstat` 零连接干扰健康探测（不再写入 `127.0.0.1`），并修复就绪态过早变绿闪烁问题
