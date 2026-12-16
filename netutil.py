@@ -7,6 +7,7 @@ import ipaddress
 import json
 import socket
 import subprocess
+import threading
 import time
 
 _CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")      # Tailscale / carrier-grade NAT
@@ -33,9 +34,10 @@ _VIRTUAL_KEYWORDS = (
     "tunnel",
 )
 
-_CACHE_TTL = 5.0
+_CACHE_TTL = 30.0
 _cache_time = 0.0
 _cache_info: dict[str, str] | None = None
+_cache_lock = threading.Lock()
 
 _PS_QUERY = r"""
 $ErrorActionPreference = 'SilentlyContinue'
@@ -75,8 +77,9 @@ $rows | ConvertTo-Json -Compress
 def clear_cache() -> None:
     """Clear the cached LAN info."""
     global _cache_time, _cache_info
-    _cache_time = 0.0
-    _cache_info = None
+    with _cache_lock:
+        _cache_time = 0.0
+        _cache_info = None
 
 
 def is_lan_ipv4(ip: str) -> bool:
@@ -190,19 +193,43 @@ def _fallback_lan_ip() -> str:
 
 
 def get_primary_lan_info(refresh: bool = False) -> dict[str, str]:
-    """Return {"adapter", "ip", "gateway"} for the primary LAN interface (cached 5s)."""
+    """Return {"adapter", "ip", "gateway"} for the primary LAN interface (cached 30s)."""
     global _cache_time, _cache_info
     now = time.monotonic()
-    if not refresh and _cache_info is not None and (now - _cache_time) < _CACHE_TTL:
-        return dict(_cache_info)
+    with _cache_lock:
+        if (
+            not refresh
+            and _cache_info is not None
+            and _cache_time > 0.0
+            and (now - _cache_time) < _CACHE_TTL
+        ):
+            return dict(_cache_info)
 
     info = _pick_best_adapter(_query_ps_adapters())
     if not info["ip"]:
         info["ip"] = _fallback_lan_ip()
 
-    _cache_info = dict(info)
-    _cache_time = now
+    with _cache_lock:
+        _cache_info = dict(info)
+        _cache_time = time.monotonic()
     return dict(info)
+
+
+def cached_local_ip() -> str:
+    """Non-blocking LAN IPv4 lookup for GUI/main-thread callers (never spawns PowerShell)."""
+    global _cache_info
+    with _cache_lock:
+        if _cache_info is not None and _cache_info.get("ip"):
+            return str(_cache_info["ip"])
+
+    ip = _fallback_lan_ip()
+    with _cache_lock:
+        if _cache_info is not None and _cache_info.get("ip"):
+            return str(_cache_info["ip"])
+        if ip and _cache_info is None:
+            # Keep _cache_time = 0.0 so background local_ip() still upgrades adapter/gateway info.
+            _cache_info = {"adapter": "", "ip": ip, "gateway": ""}
+    return ip
 
 
 def local_ip(refresh: bool = False) -> str:

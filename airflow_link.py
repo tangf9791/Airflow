@@ -125,8 +125,8 @@ class AirflowLinkServer(QObject):
                 exe = str(sys32)
         if not exe or not self.port:
             return
-        from netutil import local_ip
-        lan_ip = local_ip()
+        from netutil import cached_local_ip
+        lan_ip = cached_local_ip()
         host = socket.gethostname().split(".")[0] + ".local"
         txt_args = [f"v=3", f"host={host}"]
         if lan_ip:
@@ -148,7 +148,7 @@ class AirflowLinkServer(QObject):
         if proc is not None:
             try:
                 proc.terminate()
-                proc.wait(timeout=1.0)
+                proc.wait(timeout=0.25)
             except (OSError, subprocess.SubprocessError):
                 try:
                     proc.kill()

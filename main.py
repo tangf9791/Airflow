@@ -33,7 +33,7 @@ from config import APP_NAME, Settings, load_settings, save_settings, set_autosta
 from i18n import set_language, tr
 from lanshare import LanShare
 from link_protocol import TOGGLE_KEY_VK
-from netutil import is_lan_ipv4, local_ip
+from netutil import cached_local_ip, is_lan_ipv4, local_ip
 from runtime_ops import (
     FIREWALL_LINK_RULE,
     FIREWALL_RULE,
@@ -676,7 +676,7 @@ class ReceiverWindow(QWidget):
             bon_txt = tr("正在校验 Bonjour mDNS 广播…", "Verifying Bonjour mDNS advertisement…")
         self._set_row_state(self._chk_bonjour_dot, self._chk_bonjour_val, bon_state, bon_txt)
 
-        lan_ip = (h.get("lan_ip") if h else "") or self._settings.last_ip or local_ip()
+        lan_ip = (h.get("lan_ip") if h else "") or self._settings.last_ip or cached_local_ip()
         mc = (h.get("multicast") or {}) if h else {}
         fw_ok = h.get("firewall_ok", True) if h else True
         if not lan_ip:
@@ -685,8 +685,8 @@ class ReceiverWindow(QWidget):
         elif mc.get("conflict"):
             net_state = "warn"
             net_txt = tr(
-                f"{lan_ip} · ⚠ {mc.get('hijacker_ip')} 抢占组播路由（建议代理 TUN 绕行 224.0.0.0/4）",
-                f"{lan_ip} · ⚠ {mc.get('hijacker_ip')} hijacks 224.0.0.0/4 multicast (bypass TUN)",
+                f"{lan_ip} · ⚠ {mc.get('hijacker_ip')} 抢占组播路由（点「刷新广播 / 修复」自动锁定到局域网）",
+                f"{lan_ip} · ⚠ {mc.get('hijacker_ip')} hijacks 224.0.0.0/4 multicast (click Refresh & Repair to pin mDNS to LAN)",
             )
         elif h and not fw_ok:
             net_state = "warn"
@@ -778,12 +778,11 @@ class ReceiverWindow(QWidget):
         ux_ready = self._uxplay_ready
         ux_pid = self._uxplay_pid()
         tcp_ports = tuple(self._port_plan.get("tcp") or ())
-        lan_ip = local_ip()
 
         worker = _FuncWorker(
             lambda: run_health_check(
                 name, ctrl, ux_exe, ux_running, ux_ready,
-                lan_ip=lan_ip, uxplay_pid=ux_pid, tcp_ports=tcp_ports,
+                lan_ip="", uxplay_pid=ux_pid, tcp_ports=tcp_ports,
             )
         )
         self._bg_workers.add(worker)
@@ -911,6 +910,7 @@ class ReceiverWindow(QWidget):
         if self._shutting_down or self._repairing:
             return
         self._repairing = True
+        self._sync_mouse_hook()
         self._repair_btn.setEnabled(False)
         self._repair_btn.setText(tr("修复中…", "Repairing…"))
         self._bonjour_repair_note = ""
@@ -930,6 +930,7 @@ class ReceiverWindow(QWidget):
             worker.wait(1000)
             worker.deleteLater()
             self._repairing = False
+            self._sync_mouse_hook()
             self._repair_btn.setEnabled(True)
             self._repair_btn.setText(tr("刷新广播 / 修复", "Refresh & Repair"))
             if self._shutting_down:
@@ -938,17 +939,25 @@ class ReceiverWindow(QWidget):
             self._bonjour_ok = bool(info.get("ok"))
             self._mdns_warning = ""
             disabled = info.get("disabled_tun_ipv6") or []
+            pinned = bool(info.get("pinned_mdns_route"))
             if self._bonjour_ok:
-                if disabled:
-                    names_str = ", ".join(str(x) for x in disabled)
+                if disabled or pinned:
+                    parts_zh: list[str] = []
+                    parts_en: list[str] = []
+                    if disabled:
+                        names_str = ", ".join(str(x) for x in disabled)
+                        parts_zh.append(f"已关闭 {names_str} IPv6")
+                        parts_en.append(f"disabled IPv6 on {names_str}")
+                    if pinned:
+                        parts_zh.append("已将 mDNS 组播锁定到物理网卡")
+                        parts_en.append("pinned mDNS multicast route to LAN")
                     self._show_overlay_toast(
                         tr(
-                            f"✓ 已修复 Bonjour 崩溃（关闭了 {names_str} IPv6，IPv4 代理正常）",
-                            f"✓ Bonjour fixed (disabled IPv6 on {names_str}; IPv4 proxy unaffected)",
+                            f"✓ 修复完成（{'；'.join(parts_zh)}，IPv4 代理正常）",
+                            f"✓ Repair OK ({'; '.join(parts_en)}; IPv4 proxy unaffected)",
                         ),
                         6.0,
                     )
-                self._link.restart_mdns_advertiser(self._settings.device_name)
                 self.restart_uxplay(reason)
                 return
 
@@ -1172,6 +1181,7 @@ class ReceiverWindow(QWidget):
                 6.0,
             )
         self._refresh_health_ui()
+        self._sync_mouse_hook()
         self._update_overlay()
 
     def _on_link_ax_trusted_changed(self, trusted: bool) -> None:
@@ -1187,6 +1197,7 @@ class ReceiverWindow(QWidget):
                 6.0,
             )
         self._refresh_health_ui()
+        self._sync_mouse_hook()
         self._update_overlay()
 
     def _on_link_rtt_updated(self, rtt_ms: float) -> None:
@@ -1219,6 +1230,30 @@ class ReceiverWindow(QWidget):
         self._toast_until = time.monotonic() + duration
         self._update_overlay()
 
+    def _sync_mouse_hook(self) -> None:
+        """按需挂载/卸载全局低层鼠标钩子：空闲或阻塞弹窗/修复期间彻底卸载，防止系统光标卡顿。"""
+        if self._mouse_hook is None:
+            return
+        need = (
+            not self._shutting_down
+            and not self._dialog_open
+            and not self._repairing
+            and (
+                self._mac_input_active
+                or (
+                    self._connected
+                    and self._settings.link_enabled
+                    and self._settings.link_capture_trigger == "click_and_hotkey"
+                    and self._link.is_connected
+                    and self._link.peer_ax_trusted
+                )
+            )
+        )
+        if need:
+            self._mouse_hook.install()
+        else:
+            self._mouse_hook.uninstall()
+
     def _set_mac_capture(self, active: bool, reason: str = "") -> None:
         if active and not self._link.is_connected:
             active = False
@@ -1245,6 +1280,7 @@ class ReceiverWindow(QWidget):
         if self._mac_input_active == active:
             return
         self._mac_input_active = active
+        self._sync_mouse_hook()
         log(f"mac capture: {active} ({reason or 'toggle'})")
         if active:
             self._capture_entered_at = time.monotonic()
@@ -1388,20 +1424,25 @@ class ReceiverWindow(QWidget):
             self._embed_timer.start()
 
     def _stop_uxplay(self) -> None:
-        """终止 uxplay：先发 WM_CLOSE / terminate 优雅退出，超时再强杀。"""
+        """终止 uxplay：有可见窗口时先发 WM_CLOSE，无窗控制台进程直接终止避免主线程卡顿。"""
         proc = self._proc
         if proc and proc.state() != QProcess.ProcessState.NotRunning:
             pid = int(proc.processId())
-            if pid:
-                for hwnd in find_windows_of_pid(pid):
+            hwnds = find_windows_of_pid(pid) if pid else []
+            has_gui = bool(hwnds) or bool(self._child_hwnd and user32.IsWindow(self._child_hwnd))
+            if has_gui:
+                for hwnd in hwnds:
                     user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
                 if self._child_hwnd and user32.IsWindow(self._child_hwnd):
                     user32.PostMessageW(self._child_hwnd, WM_CLOSE, 0, 0)
-            proc.terminate()
-            if not proc.waitForFinished(1200):
-                log("uxplay did not exit gracefully, force killing")
+                proc.terminate()
+                if not proc.waitForFinished(600):
+                    log("uxplay did not exit gracefully, force killing")
+                    proc.kill()
+                    proc.waitForFinished(300)
+            else:
                 proc.kill()
-                proc.waitForFinished(800)
+                proc.waitForFinished(300)
         self._proc = None
         self._child_hwnd = 0
 
@@ -1411,6 +1452,9 @@ class ReceiverWindow(QWidget):
         self._restarting = True
         try:
             self._uxplay_ready = False
+            self._connected = False
+            self._set_mac_capture(False, "restart")
+            self._sync_mouse_hook()
             self._idle_panel.show()
             self._icon_label.show()
             self._status.show()
@@ -1431,6 +1475,7 @@ class ReceiverWindow(QWidget):
             return
         self._set_mac_capture(False, "settings")
         self._dialog_open = True
+        self._sync_mouse_hook()
         try:
             dlg = SettingsDialog(
                 self._settings, self,
@@ -1501,6 +1546,7 @@ class ReceiverWindow(QWidget):
                     self.restart_uxplay("settings applied")
         finally:
             self._dialog_open = False
+            self._sync_mouse_hook()
 
     # ---------- 客户端类型 / 画面呈现 ----------
     def _present_mode_for(self, client_type: str) -> str:
@@ -1714,6 +1760,7 @@ class ReceiverWindow(QWidget):
         self._plist_buf = ""
         self._child_hwnd = 0
         self._set_mac_capture(False, "stream disconnected")
+        self._sync_mouse_hook()
         if self._chooser is not None:
             self._chooser.hide()
         self._restore_idle_status()
@@ -1841,6 +1888,7 @@ class ReceiverWindow(QWidget):
             self._connected_at = datetime.now()
             self._mdns_warning = ""
             log("client connected")
+            self._sync_mouse_hook()
             if self._settings.connect_sound:
                 self._play_connect_sound()
         if evt["disconnected"] and self._connected:
@@ -2268,7 +2316,6 @@ def main() -> int:
         natural_scroll_fn=lambda: window._settings.link_natural_scroll,
         log_fn=log,
     )
-    window._mouse_hook.install()
 
     window.start()
     rc = app.exec()

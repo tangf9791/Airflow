@@ -227,7 +227,7 @@ def _wait_bonjour_stable(timeout: float = 12.0, settle: float = 2.2,
 
 
 _REPAIR_BONJOUR_PS = r"""
-param([string]$OutJson)
+param([string]$OutJson, [string]$LanIp = '')
 $ErrorActionPreference = 'SilentlyContinue'
 function Get-BonjourStatus {
     $raw = (sc.exe query "Bonjour Service" 2>&1 | Out-String)
@@ -267,21 +267,72 @@ if ($info.state -ne 'RUNNING') {
         if ($info.state -ne 'RUNNING' -and $info.exit_code -eq 1067) { $crashed1067 = $true }
     }
 }
+$pinnedMdns = $false
+$lanAdapter = ''
+$lanIfIndex = $null
+if ($LanIp) {
+    $ipObj = Get-NetIPAddress -AddressFamily IPv4 -IPAddress $LanIp | Select-Object -First 1
+    if ($ipObj) {
+        $lanIfIndex = [int]$ipObj.InterfaceIndex
+        $lanAdapter = [string]$ipObj.InterfaceAlias
+    }
+}
+if (-not $lanIfIndex) {
+    $phys = Get-NetAdapter -Physical | Where-Object { $_.Status -eq 'Up' } | Select-Object -First 1
+    if ($phys) {
+        $lanIfIndex = [int]$phys.ifIndex
+        $lanAdapter = [string]$phys.Name
+    }
+}
+if ($info.state -eq 'RUNNING' -and $lanIfIndex) {
+    $lanRoute = Get-NetRoute -DestinationPrefix '224.0.0.0/4' -InterfaceIndex $lanIfIndex -AddressFamily IPv4 | Select-Object -First 1
+    $lanMetric = if ($lanRoute) { [int]$lanRoute.RouteMetric + [int]$lanRoute.InterfaceMetric } else { 999999 }
+    $upIfs = @{}
+    Get-NetIPInterface -AddressFamily IPv4 | Where-Object { $_.ConnectionState -eq 'Connected' } | ForEach-Object {
+        $upIfs[[int]$_.ifIndex] = [int]$_.InterfaceMetric
+    }
+    $hasConflict = $false
+    foreach ($r in (Get-NetRoute -DestinationPrefix '224.0.0.0/4' -AddressFamily IPv4)) {
+        $idx = [int]$r.ifIndex
+        if ($idx -eq $lanIfIndex -or $r.InterfaceAlias -match 'Loopback' -or -not $upIfs.ContainsKey($idx)) { continue }
+        $ifaceMet = if ($r.InterfaceMetric -ne $null) { [int]$r.InterfaceMetric } else { $upIfs[$idx] }
+        $tot = [int]$r.RouteMetric + $ifaceMet
+        if ($tot -lt $lanMetric) {
+            $hasConflict = $true
+            break
+        }
+    }
+    $existingPin = Get-NetRoute -DestinationPrefix '224.0.0.251/32' -InterfaceIndex $lanIfIndex -AddressFamily IPv4 -PolicyStore ActiveStore | Select-Object -First 1
+    if ($hasConflict -or $existingPin) {
+        Remove-NetRoute -DestinationPrefix '224.0.0.251/32' -PolicyStore ActiveStore -Confirm:$false | Out-Null
+        New-NetRoute -DestinationPrefix '224.0.0.251/32' -InterfaceIndex $lanIfIndex -NextHop '0.0.0.0' -RouteMetric 1 -PolicyStore ActiveStore | Out-Null
+        $verifyPin = Get-NetRoute -DestinationPrefix '224.0.0.251/32' -InterfaceIndex $lanIfIndex -AddressFamily IPv4 -PolicyStore ActiveStore | Select-Object -First 1
+        if ($verifyPin) { $pinnedMdns = $true }
+    }
+}
 $payload = [ordered]@{
     ok = ($info.state -eq 'RUNNING')
     state = $info.state
     exit_code = $info.exit_code
     disabled_tun_ipv6 = @($disabled)
     crashed_1067 = $crashed1067
+    pinned_mdns_route = $pinnedMdns
+    lan_adapter = $lanAdapter
 }
 $payload | ConvertTo-Json -Compress | Set-Content -Path $OutJson -Encoding UTF8
 """
 
 
 def repair_bonjour(log_fn=None, process_qt_events: bool = True) -> dict:
-    """提权修复 Bonjour 服务：重启后持续观测是否秒崩（1067），若由虚拟 TUN IPv6 触发则关闭虚拟网卡 IPv6 后重拉。"""
+    """提权修复 Bonjour 服务：处理 TUN IPv6 秒崩（1067）并锁定 224.0.0.251/32 mDNS 路由到物理网卡。"""
     log = log_fn or (lambda _m: None)
     log("bonjour: 启动诊断与自动修复")
+    lan_ip = ""
+    try:
+        from netutil import local_ip
+        lan_ip = local_ip()
+    except Exception:  # noqa: BLE001
+        lan_ip = ""
     tmp = Path(tempfile.gettempdir())
     script_file = tmp / "airflow_bonjour_repair.ps1"
     result_file = tmp / "airflow_bonjour_repair.json"
@@ -294,12 +345,16 @@ def repair_bonjour(log_fn=None, process_qt_events: bool = True) -> dict:
     except OSError as exc:
         log(f"bonjour: 写入修复脚本失败 {exc}")
         info = _bonjour_query_info()
-        return {"ok": False, "state": info["state"], "exit_code": info["win32_exit_code"], "disabled_tun_ipv6": [], "crashed_1067": False}
+        return {
+            "ok": False, "state": info["state"], "exit_code": info["win32_exit_code"],
+            "disabled_tun_ipv6": [], "crashed_1067": False, "pinned_mdns_route": False,
+        }
 
+    lan_ip_arg = f' -LanIp "{lan_ip}"' if lan_ip else ""
     try:
         rc = shell32.ShellExecuteW(
             None, "runas", "powershell.exe",
-            f'-NoProfile -ExecutionPolicy Bypass -File "{script_file}" -OutJson "{result_file}"',
+            f'-NoProfile -ExecutionPolicy Bypass -File "{script_file}" -OutJson "{result_file}"{lan_ip_arg}',
             None, 0,
         )
         if not rc or int(rc) <= 32:
@@ -307,12 +362,16 @@ def repair_bonjour(log_fn=None, process_qt_events: bool = True) -> dict:
             info = _bonjour_query_info()
             return {
                 "ok": False, "state": info["state"], "exit_code": info["win32_exit_code"],
-                "disabled_tun_ipv6": [], "crashed_1067": False, "uac_cancelled": True,
+                "disabled_tun_ipv6": [], "crashed_1067": False, "pinned_mdns_route": False,
+                "uac_cancelled": True,
             }
     except OSError as exc:
         log(f"bonjour: 修复调用失败 {exc}")
         info = _bonjour_query_info()
-        return {"ok": False, "state": info["state"], "exit_code": info["win32_exit_code"], "disabled_tun_ipv6": [], "crashed_1067": False}
+        return {
+            "ok": False, "state": info["state"], "exit_code": info["win32_exit_code"],
+            "disabled_tun_ipv6": [], "crashed_1067": False, "pinned_mdns_route": False,
+        }
 
     deadline = time.monotonic() + 20.0
     parsed: dict | None = None
@@ -335,6 +394,7 @@ def repair_bonjour(log_fn=None, process_qt_events: bool = True) -> dict:
             "exit_code": info["win32_exit_code"],
             "disabled_tun_ipv6": [],
             "crashed_1067": (not stable and info["win32_exit_code"] == 1067),
+            "pinned_mdns_route": False,
         }
     else:
         # 即使脚本刚写完 JSON，再稳妥复核一次实际系统服务状态
@@ -342,12 +402,14 @@ def repair_bonjour(log_fn=None, process_qt_events: bool = True) -> dict:
         parsed["state"] = info["state"]
         parsed["exit_code"] = info["win32_exit_code"]
         parsed["ok"] = info["state"] == "RUNNING"
+        parsed.setdefault("pinned_mdns_route", False)
         if not parsed["ok"] and info["win32_exit_code"] == 1067:
             parsed["crashed_1067"] = True
 
     log(
         f"bonjour: 修复结果 ok={parsed['ok']} state={parsed['state']} "
-        f"exit={parsed['exit_code']} disabled_tun_ipv6={parsed.get('disabled_tun_ipv6')}"
+        f"exit={parsed['exit_code']} disabled_tun_ipv6={parsed.get('disabled_tun_ipv6')} "
+        f"pinned_mdns_route={parsed.get('pinned_mdns_route')}"
     )
     return parsed
 
@@ -798,35 +860,66 @@ def check_airplay_mdns_full(device_name: str, timeout: float = 1.6) -> dict:
 
 
 def _parse_multicast_routes(route_output: str, lan_ip: str = "") -> dict:
-    """解析 `route print 224.0.0.0` 输出，识别是否有虚拟网卡抢占 mDNS 组播路由。"""
+    """解析 `route print 224.0.0.0` 与 `224.0.0.251` 输出，识别虚拟网卡抢占及 mDNS /32 锁定状态。"""
     lan_metric: int | None = None
     hijacker_ip = ""
     hijacker_metric: int | None = None
+    pin_lan_metric: int | None = None
+    pin_other_ip = ""
+    pin_other_metric: int | None = None
     routes: list[dict] = []
     for raw in (route_output or "").splitlines():
         parts = raw.split()
-        if len(parts) < 5 or parts[0] != "224.0.0.0":
+        if len(parts) < 5:
+            continue
+        dest, mask = parts[0], parts[1]
+        if not ((dest == "224.0.0.0" and mask == "240.0.0.0") or (dest == "224.0.0.251" and mask == "255.255.255.255")):
             continue
         iface_ip = parts[-2].strip()
         try:
             metric = int(parts[-1])
         except ValueError:
             continue
-        routes.append({"interface": iface_ip, "metric": metric})
-        if lan_ip and iface_ip == lan_ip:
-            if lan_metric is None or metric < lan_metric:
-                lan_metric = metric
-        elif iface_ip not in ("", "127.0.0.1", "0.0.0.0"):
-            if hijacker_metric is None or metric < hijacker_metric:
-                hijacker_metric = metric
-                hijacker_ip = iface_ip
-    conflict = bool(
-        lan_metric is not None
-        and hijacker_metric is not None
-        and hijacker_metric < lan_metric
+        routes.append({"prefix": f"{dest}/32" if dest == "224.0.0.251" else "224.0.0.0/4", "interface": iface_ip, "metric": metric})
+        if dest == "224.0.0.251":
+            if lan_ip and iface_ip == lan_ip:
+                if pin_lan_metric is None or metric < pin_lan_metric:
+                    pin_lan_metric = metric
+            elif iface_ip not in ("", "127.0.0.1", "0.0.0.0"):
+                if pin_other_metric is None or metric < pin_other_metric:
+                    pin_other_metric = metric
+                    pin_other_ip = iface_ip
+        else:
+            if lan_ip and iface_ip == lan_ip:
+                if lan_metric is None or metric < lan_metric:
+                    lan_metric = metric
+            elif iface_ip not in ("", "127.0.0.1", "0.0.0.0"):
+                if hijacker_metric is None or metric < hijacker_metric:
+                    hijacker_metric = metric
+                    hijacker_ip = iface_ip
+
+    mdns_pinned = bool(
+        lan_ip
+        and pin_lan_metric is not None
+        and (pin_other_metric is None or pin_lan_metric <= pin_other_metric)
     )
+    if mdns_pinned:
+        conflict = False
+        hijacker_ip = ""
+        hijacker_metric = None
+    elif lan_ip and pin_other_metric is not None and (pin_lan_metric is None or pin_other_metric < pin_lan_metric):
+        conflict = True
+        hijacker_ip = pin_other_ip
+        hijacker_metric = pin_other_metric
+    else:
+        conflict = bool(
+            lan_metric is not None
+            and hijacker_metric is not None
+            and hijacker_metric < lan_metric
+        )
     return {
         "conflict": conflict,
+        "mdns_pinned": mdns_pinned,
         "lan_ip": lan_ip,
         "lan_metric": lan_metric,
         "hijacker_ip": hijacker_ip if conflict else "",
@@ -836,23 +929,27 @@ def _parse_multicast_routes(route_output: str, lan_ip: str = "") -> dict:
 
 
 def check_multicast_conflict(lan_ip: str = "") -> dict:
-    """检查当前系统 mDNS 组播路由（224.0.0.0/4）是否被低跃点虚拟网卡抢占。"""
+    """检查当前系统 mDNS 组播路由（224.0.0.0/4 与 224.0.0.251/32）是否被低跃点虚拟网卡抢占。"""
     if not lan_ip:
         try:
             from netutil import local_ip
             lan_ip = local_ip()
         except Exception:  # noqa: BLE001
             lan_ip = ""
-    try:
-        res = subprocess.run(
-            ["route", "print", "224.0.0.0"],
-            capture_output=True, text=True, timeout=5,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        out = res.stdout or ""
-    except (OSError, subprocess.SubprocessError):
-        out = ""
-    return _parse_multicast_routes(out, lan_ip=lan_ip)
+    chunks: list[str] = []
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    for target in ("224.0.0.0", "224.0.0.251"):
+        try:
+            res = subprocess.run(
+                ["route", "print", target],
+                capture_output=True, text=True, timeout=5,
+                creationflags=flags,
+            )
+            if res.stdout:
+                chunks.append(res.stdout)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return _parse_multicast_routes("\n".join(chunks), lan_ip=lan_ip)
 
 
 def run_health_check(
@@ -905,7 +1002,7 @@ def run_health_check(
     multicast = (
         check_multicast_conflict(lan_ip)
         if lan_ip
-        else {"conflict": False, "lan_ip": "", "lan_metric": None, "hijacker_ip": "", "hijacker_metric": None}
+        else {"conflict": False, "mdns_pinned": False, "lan_ip": "", "lan_metric": None, "hijacker_ip": "", "hijacker_metric": None}
     )
 
     if engine == "error" or b_state != "RUNNING" or not lan_ip:

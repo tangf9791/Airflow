@@ -510,7 +510,7 @@ def test_airflow_link_server_roundtrip():
 
 
 def test_companion_script_and_stream_stats(monkeypatch):
-    monkeypatch.setattr(lanshare, "local_ip", lambda: "192.168.10.40")
+    monkeypatch.setattr(lanshare, "cached_local_ip", lambda: "192.168.10.40")
     sh = lanshare.build_companion_script(share_port=8123, link_port=24810, link_token="654321")
     assert sh is not None
     assert 'PC_IP="192.168.10.40"' in sh
@@ -592,7 +592,7 @@ def test_airflow_link_relative_delta_coalescing():
 
 
 def test_swift_and_setup_script_v2110_guards(monkeypatch):
-    monkeypatch.setattr(lanshare, "local_ip", lambda: "192.168.10.40")
+    monkeypatch.setattr(lanshare, "cached_local_ip", lambda: "192.168.10.40")
     sh = lanshare.build_companion_script(share_port=8123, link_port=24810, link_token="999999")
     assert sh is not None
     assert "tccutil reset Accessibility com.airflow.companion" in sh
@@ -1248,6 +1248,100 @@ def test_find_listening_tcp_port_multi():
     finally:
         srv.close()
     assert runtime_ops.find_listening_tcp_port((1, port, 2)) == 0
+
+
+def test_cached_local_ip_never_spawns_powershell(monkeypatch):
+    import netutil
+
+    netutil.clear_cache()
+    called = {"ps": 0}
+
+    def _boom():
+        called["ps"] += 1
+        raise AssertionError("PowerShell must not be invoked by cached_local_ip")
+
+    monkeypatch.setattr(netutil, "_query_ps_adapters", _boom)
+    monkeypatch.setattr(netutil, "_fallback_lan_ip", lambda: "192.168.10.40")
+    assert netutil.cached_local_ip() == "192.168.10.40"
+    assert called["ps"] == 0
+
+    # Even with an empty cache fallback, repeated calls do not hit PowerShell.
+    netutil.clear_cache()
+    monkeypatch.setattr(netutil, "_cache_info", {"adapter": "Ethernet", "ip": "192.168.10.88", "gateway": "192.168.10.1"})
+    monkeypatch.setattr(netutil, "_cache_time", 1.0)  # stale vs monotonic(), still non-blocking
+    assert netutil.cached_local_ip() == "192.168.10.88"
+    assert called["ps"] == 0
+    netutil.clear_cache()
+
+
+def test_parse_multicast_routes_recognizes_pinned_mdns():
+    pinned_sample = """
+        224.0.0.0        240.0.0.0         On-link     192.168.10.40    281
+        224.0.0.0        240.0.0.0         On-link        198.18.0.1    256
+      224.0.0.251  255.255.255.255         On-link     192.168.10.40     26
+"""
+    res = runtime_ops._parse_multicast_routes(pinned_sample, lan_ip="192.168.10.40")
+    assert res["conflict"] is False
+    assert res["mdns_pinned"] is True
+    assert res["hijacker_ip"] == ""
+
+
+def test_mouse_hook_installed_only_on_demand(monkeypatch):
+    _qapp()
+    monkeypatch.setattr(airflow_main, "log", lambda _m: None)
+    monkeypatch.setattr(airflow_main, "save_settings", lambda _s: None)
+
+    events: list[str] = []
+
+    class _FakeMouseHook:
+        def install(self):
+            events.append("install")
+            return True
+
+        def uninstall(self):
+            events.append("uninstall")
+
+        def release_all_buttons(self):
+            events.append("release")
+
+    s = config.Settings(
+        connect_sound=False,
+        tray_enabled=False,
+        status_overlay=False,
+        link_enabled=True,
+        link_capture_trigger="click_and_hotkey",
+        link_require_stream=False,
+    )
+    win = airflow_main.ReceiverWindow(s, no_uxplay=True)
+    try:
+        win._mouse_hook = _FakeMouseHook()
+        # Idle: must uninstall / never stay installed while idle
+        win._sync_mouse_hook()
+        assert events[-1] == "uninstall"
+
+        # Streaming + link connected + ax_trusted + click_and_hotkey -> installs
+        win._connected = True
+        win._link._connected = True
+        win._link._peer_ax_trusted = True
+        win._sync_mouse_hook()
+        assert events[-1] == "install"
+
+        # Opening settings or disconnecting -> uninstalls
+        win._dialog_open = True
+        win._sync_mouse_hook()
+        assert events[-1] == "uninstall"
+
+        win._dialog_open = False
+        win._connected = False
+        win._mac_input_active = True
+        win._sync_mouse_hook()
+        assert events[-1] == "install"
+    finally:
+        win._link._connected = False
+        win._shutting_down = True
+        win._link.stop()
+        win._overlay.close()
+        win.close()
 
 
 

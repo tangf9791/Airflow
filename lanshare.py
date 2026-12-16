@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from i18n import current_lang
-from netutil import local_ip
+from netutil import cached_local_ip
 from runtime_ops import mac_asset_text
 
 _DEFAULT_PORT = 8123
@@ -178,7 +178,7 @@ def find_companion_dmg() -> Path | None:
 def build_companion_script(share_port: int, link_port: int, link_token: str) -> str | None:
     """生成已注入 PC IP / 主机名 / 端口 / 口令的 Mac 伴侣一键编译脚本。"""
     tpl = mac_asset_text("setup-companion.sh")
-    ip = local_ip()
+    ip = cached_local_ip()
     if tpl is None or not ip:
         return None
     try:
@@ -323,7 +323,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_companion_swift()
         elif path in ("/", "/index.html"):
             body = render_share_page(
-                local_ip() or "127.0.0.1",
+                cached_local_ip() or "127.0.0.1",
                 int(getattr(self.server, "airflow_port", 0)),
                 int(getattr(self.server, "link_port", 24810)),
                 str(getattr(self.server, "link_token", "")),
@@ -347,7 +347,7 @@ class LanShare:
         return self._httpd is not None
 
     def url(self) -> str:
-        return f"http://{local_ip()}:{self.port}/"
+        return f"http://{cached_local_ip()}:{self.port}/"
 
     def start(self, port: int = _DEFAULT_PORT, link_port: int = 24810,
               link_token: str = "") -> tuple[bool, str]:
@@ -355,7 +355,7 @@ class LanShare:
             self._httpd.link_port = link_port
             self._httpd.link_token = link_token
             return True, self.url()
-        if local_ip() == "":
+        if cached_local_ip() == "":
             return False, "无法获取本机局域网 IP"
         if find_companion_dmg() is None and mac_asset_text("setup-companion.sh") is None:
             return False, "未找到 Mac 客户端资源（安装包不完整）"
