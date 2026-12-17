@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Airflow Link protocol: JSON-line framing and Windows VK -> macOS CGKeyCode mapping."""
+"""Airseam Link protocol: JSON-line framing and Windows VK -> macOS CGKeyCode mapping."""
 
 from __future__ import annotations
 

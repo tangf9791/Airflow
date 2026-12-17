@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="app_icon.png" alt="Airflow Icon" width="128" />
+  <img src="app_icon.png" alt="Airseam Icon" width="128" />
 </p>
 
-<h1 align="center">Airflow</h1>
+<h1 align="center">Airseam</h1>
 
 <p align="center">
-  <b>Turn your Windows PC into a native AirPlay display + wireless Mac KVM.</b><br/>
-  Zero Mac screen-capture agent required · Built-in low-latency keyboard/mouse &amp; clipboard sync · Free &amp; Open Source (MIT)
+  <b>View &amp; control your Mac inside a Windows window — native AirPlay video + 333 Hz mouse/keyboard + concealed clipboard guard.</b><br/>
+  Zero macOS Screen Recording permission · Built for Windows + Mac dual-device developers · Free &amp; Open Source (GPL-3.0)
 </p>
 
 <p align="center">
@@ -15,42 +15,52 @@
 
 ---
 
-## Why Airflow?
+## Why Airseam?
 
-Many people work across both a **Windows desktop** and a **MacBook / iPad**, yet end up either buying extra capture cards/dongles or dedicating their main Windows monitor solely to a separate input source.
+If your main desktop runs **Windows** (high-refresh OLED/monitor, GPU/AI/gaming) and you keep a **MacBook or Mac mini** beside it for Xcode, iOS builds, or CLI workflows, every bridge has an annoying catch:
 
-Airflow opens macOS/iPadOS **native AirPlay mirroring** right inside a clean Windows window (or fullscreen monitor) and pairs it with **Airflow Companion** — a tiny native Swift menu-bar helper on macOS — so you can seamlessly control Mac with your Windows keyboard & mouse and share clipboards, while switching back to Windows with a single hotkey.
+- **Hardware KVMs**: 3–5 s monitor EDID blackouts, scrambled macOS windows, no shared clipboard, or lost 144 Hz+ G-Sync/HDR.
+- **Software KVMs (Deskflow / Barrier / Synergy)**: No display sharing, cursor stutter/drift above 125–150 Hz gaming mice, flaky clipboard loops.
+- **Remote Desktop hosts on macOS (Parsec / Sunshine / RustDesk)**: Require persistent macOS Screen Recording daemons that often break across OS updates and mangle `Ctrl / Opt / Cmd` shortcuts.
+- **Generic AirPlay Receivers (AirServer / Reflector / Mirlow)**: View-only on macOS — you still need a second mouse and keyboard.
 
-| Feature | Airflow (v3.1) | Generic AirPlay Receivers | Parsec / Sunshine | Standalone Software KVM |
-| --- | --- | --- | --- | --- |
-| **Mac Screen Capture App** | Not needed (100% Native AirPlay) | Not needed | Requires host server | Does not mirror video |
-| **Keyboard & Mouse Back-Control** | Built-in (`F4` toggle, 250Hz delta) | None | Built-in | Requires separate setup |
-| **Two-Way Clipboard Sync** | Automatic | None | Partial | Supported |
-| **Keymap Presets (Windows → Mac)** | `Alt→⌘ / Win→⌥ / Ctrl→⌃` + more | N/A | Manual | Manual |
-| **Hyper-V / WSL Port Conflict Guard** | Automatic pre-flight + recovery | Often black-screens | N/A | N/A |
-| **Price & License** | **Free & Open Source (MIT)** | Usually Paid ($15–$40) | Freemium / Closed | Varies |
+**Airseam** splits video and input intentionally: it embeds macOS/iPadOS **native AirPlay mirroring** (`uxplay` + GStreamer D3D11) inside a Windows window while **Airseam Companion** (a tiny native Swift menu-bar app requiring only Accessibility + Local Network) delivers 333 Hz relative-delta input, Windows → Mac keymap presets, and privacy-safe two-way clipboard sync.
+
+| Feature | Airseam (v3.2) | Generic AirPlay Receivers | Parsec / Sunshine (Mac host) | Deskflow | Hardware EDID KVM |
+| --- | --- | --- | --- | --- | --- |
+| **Mac Screen Recording Permission** | **None (100% Native AirPlay)** | None | Required (fragile on OS updates) | None | None |
+| **Keyboard & Mouse Back-Control** | **333 Hz relative delta (`F4`)** | None on macOS | Built-in | Requires 2 monitors | Hardware passthrough |
+| **High-Polling Mouse (>150 Hz)** | **Smooth (`virtualCursor`)** | N/A | Varies | Known drift/stutter | Native |
+| **Password-Safe Clipboard Sync** | **Auto + Concealed filter** | None | Partial / Manual | Text/screenshot bugs | None |
+| **Pre-Boot / FileVault & 4K120 HDR Gaming** | ❌ Use Hardware KVM | ❌ | ❌ | ❌ | ✅ |
+| **License** | **GPL-3.0** | Paid ($15–$40) / GPL | Freemium / GPL-3.0 | GPL-2.0 | Hardware |
+
+### When NOT to use Airseam
+- You need **FileVault pre-boot / BIOS** access or uncompressed **4K 120 Hz HDR competitive gaming** — buy a hardware EDID/IP-KVM.
+- You already run two physical monitors side-by-side and only want mouse sharing — Deskflow is simpler.
+- Both devices sit on AP-isolated campus/hotel Wi-Fi with multicast blocked — AirPlay discovery requires normal LAN multicast.
 
 ---
 
-## v3.1.0 Highlights
+## v3.2.0 Highlights
 
-- **Smart Hyper-V / WSL Port Avoidance**: Probes TCP `7000/7001/7100` & UDP `6000/6001/7011` at startup and auto-switches away from Windows `excludedportrange` reservations (fixing post-reboot black screens on Hyper-V/WSL machines).
-- **Full ZH / EN Bilingual Experience**: Follows OS language automatically (`Auto` / `简体中文` / `English`) across Windows UI, tray menu, status overlay, LAN sharing web page, and `Airflow Companion.app`.
-- **Clean Architecture (Deskflow Removed)**: Dropped legacy third-party KVM bundles for a smaller footprint and zero-confusion setup powered natively by `Airflow Companion`.
-- **Lower-Latency D3D11 Default & Sub-Second Startup**: `--onedir` distribution with async Bonjour/firewall initialization and `d3d11videosink` by default.
-- **Safety & Reliability Guards**: Real-time macOS Accessibility (`AXIsProcessTrusted`) status handshake, matched-only hook key releases + `release_all` on exit (zero stuck keys), stream-gated capture protection, and mDNS sleep/wake recovery.
+- **Rebranded & GPL-3.0 Aligned (`Airflow` → `Airseam`)**: Resolves naming collision and aligns licensing cleanly with bundled `UxPlay` and `PyQt6` (auto-migrates `%APPDATA%\Airflow\config.json` and `~/.config/airflow-companion.json` transparently).
+- **Zero OS Mouse Stutter (`WH_MOUSE_LL` On-Demand + Non-Blocking UI)**: Eliminated synchronous PowerShell LAN IP lookups and blocking `waitForFinished` waits on the Qt main thread; `GlobalMouseHook` mounts only during active Mac control or click-to-capture streaming.
+- **1-Click Bonjour & Multicast Route Repair**: Refresh & Repair pins `224.0.0.251/32` to the physical LAN NIC *before* restarting Apple Bonjour and automatically disables TUN IPv6 (`FlClash` / `Mihomo` / `Wintun`) if `1067 / 0xc0000409` crashes occur — keeping IPv4 proxy traffic intact.
+- **Password Manager Clipboard Protection**: Filters `ExcludeClipboardContentFromMonitorProcessing` / `Clipboard Viewer Ignore` on Windows and `org.nspasteboard.ConcealedType` / `TransientType` / `AutoGeneratedType` on macOS so 1Password, KeePass, and Apple Passwords secrets never leave your machine.
+- **Mirlow-Inspired Low-Latency Tuning**: Requests `1920x1088` when `1080p High` is chosen to nudge Apple devices onto lower-latency HEVC/H.265, and adds Windows `TcpAckFrequency=1` / `TCPNoDelay=1` tuning to `netopt.py`.
 
 ---
 
 ## 3-Step Quick Start
 
-### 1. Install Airflow on Windows
+### 1. Install Airseam on Windows
 
-Download from [Releases](https://github.com/tangf9791/Airflow/releases):
-- **Recommended**: `Airflow-v*-win64-setup.exe` (Windows Installer)
-- **Portable**: `Airflow-v*-win64-portable.zip` (extract and run `Airflow.exe`)
+Download from [Releases](https://github.com/tangf9791/Airseam/releases):
+- **Installer (Recommended)**: `Airseam-v*-win64-setup.exe`
+- **Portable (Zero-Install ZIP)**: `Airseam-v*-win64-portable.zip` (extract and run `Airseam.exe`)
 
-On first launch, Airflow silently installs Apple Bonjour (accept the UAC prompt) and adds Windows Firewall inbound rules for `uxplay` and `Airflow Link`.
+On first launch, Airseam silently installs Apple Bonjour (accept the UAC prompt) and adds Windows Firewall inbound rules for `uxplay` and `Airseam Link`.
 
 ### 2. Mirror from Mac or iPad
 
@@ -58,10 +68,10 @@ Open **Control Center → Screen Mirroring** on your MacBook or iPad and choose 
 
 ### 3. *(Optional)* Control Mac with Your Windows Keyboard & Mouse
 
-1. Download **`Airflow-Companion-universal.dmg`** from [Releases](https://github.com/tangf9791/Airflow/releases) — or press **F3** in Airflow to open the LAN download & pairing page.
-2. Drag **Airflow Companion** into **Applications** and launch it.
+1. Download **`Airseam-Companion-universal.dmg`** from [Releases](https://github.com/tangf9791/Airseam/releases) — or press **F3** in Airseam to open the LAN download & pairing page.
+2. Drag **Airseam Companion** into **Applications** and launch it.
    > First launch note: if macOS warns about an unidentified developer (ad-hoc signed), go to **System Settings → Privacy & Security** and click **Open Anyway** once.
-3. It auto-discovers your Windows PC via Bonjour (`_airflow-link._tcp`). Enter the **6-digit pairing code** shown in Airflow and grant **Accessibility** + **Local Network** permissions when prompted.
+3. It auto-discovers your Windows PC via Bonjour (`_airseam-link._tcp`). Enter the **6-digit pairing code** shown in Airseam and grant **Accessibility** + **Local Network** permissions when prompted.
 4. Once AirPlay is streaming, click the video window or press **F4** to control macOS (press **F4** again or `Alt+Tab` to return to Windows).
 
 ---
@@ -75,34 +85,37 @@ Open **Control Center → Screen Mirroring** on your MacBook or iPad and choose 
 | **F3** | Copy LAN Companion download & pairing URL |
 | **F4** | Toggle Mac keyboard & mouse control *(configurable: Right Ctrl / Right Alt / etc.)* |
 | **F5** | Restart AirPlay receiver |
-| **ESC / Q** | Quit Airflow cleanly and restore cursor / held keys |
+| **ESC / Q** | Quit Airseam cleanly and restore cursor / held keys |
 
 ---
 
 ## Troubleshooting
 
-- **Mac/iPad cannot discover Airflow on LAN**:
+- **Mac/iPad cannot discover Airseam on LAN**:
   - Ensure both devices share the same subnet/Wi-Fi.
-  - If you run proxy/VPN TUN software (e.g., FlClash, Clash Verge, Tailscale), bypass LAN CIDR (`192.168.0.0/16`, `10.0.0.0/8`), multicast (`224.0.0.0/4`), and `*.local`.
-  - Right-click the tray icon → **Refresh AirPlay (Restart Bonjour)**.
+  - Click **Refresh & Repair** on the dashboard (or tray menu) — it disables conflicting TUN IPv6 (`FlClash` / `Wintun`) for `Bonjour 1067` crashes and pins `224.0.0.251/32` to your physical NIC.
 - **Screen connects ("Streaming") but stays black after Windows reboot**:
-  - Windows Hyper-V / WSL sometimes reserves TCP `7100`. Airflow v3.1.0 automatically detects excluded ports before launch and falls back to an available `-p <base>` range.
+  - Windows Hyper-V / WSL sometimes reserves TCP `7100`. Airseam automatically detects excluded ports before launch and relocates only blocked ports.
 - **Accessibility checked on Mac but clicks/keys do nothing**:
-  - After replacing `Airflow Companion.app`, macOS TCC can keep a stale signature grant. In **System Settings → Privacy & Security → Accessibility**, select `Airflow Companion`, click **`-`** to remove it, then click **`+`** to re-add it.
-- **Logs**: Windows `%TEMP%\Airflow.log` · macOS `/tmp/airflow-companion.log`.
+  - After replacing `Airseam Companion.app`, macOS TCC can keep a stale signature grant. In **System Settings → Privacy & Security → Accessibility**, select `Airseam Companion`, click **`-`** to remove it, then click **`+`** to re-add it.
+- **Logs**: Windows `%TEMP%\Airseam.log` · macOS `/tmp/airseam-companion.log`.
 
 ---
 
 ## Roadmap
 
-- **v4.0 (Planned)**: Optional ultra-low-latency direct capture channel (`ScreenCaptureKit` + `VideoToolbox` hardware H.265/HEVC over UDP) directly inside `Airflow Companion` as an opt-in "Turbo Mode" alongside zero-install AirPlay.
+- **v4.0 "Turbo Mode" (Next)**: Native Swift `CGVirtualDisplay` + `ScreenCaptureKit` + `VTCompressionSession` HEVC over raw RTP/UDP into GStreamer `d3d11h265dec` (plus instant TCP-signaled IDR recovery), targeting **`<20 ms`** glass-to-glass latency alongside zero-install AirPlay.
 
 ---
 
-## Documentation & Credits
+## Documentation, License & Third-Party Attribution
 
 - Architecture & CI/CD: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - Building from source: [DEVELOPING.md](DEVELOPING.md)
 - Changelog: [CHANGELOG.md](CHANGELOG.md)
-- License: [MIT](LICENSE)
-- Credits: [UxPlay](https://github.com/FDH2/UxPlay) (GPL-3.0), [yztshh/Uxplay-airplay](https://github.com/yztshh/Uxplay-airplay)
+- License: **[GNU GPL v3.0](LICENSE)**
+- Third-Party Components:
+  - [FDH2/UxPlay](https://github.com/FDH2/UxPlay) (GPL-3.0) & Windows runtime build from [yztshh/Uxplay-airplay](https://github.com/yztshh/Uxplay-airplay)
+  - [PyQt6](https://www.riverbankcomputing.com/software/pyqt/) (GPL-3.0)
+  - [GStreamer](https://gstreamer.freedesktop.org/) (LGPL-2.1)
+  - [Mirlow](https://github.com/franciscogfsm/mirlow) (GPL-3.0 — inspiration for `1920x1088` HEVC forcing & Windows TCP Quick-ACK tuning)

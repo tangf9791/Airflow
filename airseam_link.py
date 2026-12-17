@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Windows-side TCP server for Airflow Link (low-latency Mac companion input & clipboard bridge)."""
+"""Windows-side TCP server for Airseam Link (low-latency Mac companion input & clipboard bridge)."""
 
 from __future__ import annotations
 
@@ -20,8 +20,8 @@ from link_protocol import (
 )
 
 
-class AirflowLinkServer(QObject):
-    """Background TCP JSON-line server bridging mouse/keyboard/clipboard to AirflowCompanion."""
+class AirseamLinkServer(QObject):
+    """Background TCP JSON-line server bridging mouse/keyboard/clipboard to AirseamCompanion."""
 
     connected_changed = pyqtSignal(bool, str)
     clipboard_received = pyqtSignal(str)
@@ -55,7 +55,7 @@ class AirflowLinkServer(QObject):
         self._last_remote_clip: str = ""
         self._last_sent_clip: str = ""
         self._dns_proc: subprocess.Popen | None = None
-        self._device_name: str = "Airflow"
+        self._device_name: str = "Airseam"
         self._advertise_mdns: bool = False
 
     @property
@@ -79,11 +79,11 @@ class AirflowLinkServer(QObject):
         return self._peer_airplay_names
 
     def start(self, port: int = DEFAULT_LINK_PORT, token: str = "",
-              device_name: str = "Airflow", advertise_mdns: bool = False) -> tuple[bool, str]:
+              device_name: str = "Airseam", advertise_mdns: bool = False) -> tuple[bool, str]:
         if self._srv_sock is not None:
             return True, f"port {self.port}"
         self._token = token.strip()
-        self._device_name = (device_name or "Airflow").strip() or "Airflow"
+        self._device_name = (device_name or "Airseam").strip() or "Airseam"
         self._advertise_mdns = advertise_mdns
         self._stop_event.clear()
 
@@ -101,13 +101,13 @@ class AirflowLinkServer(QObject):
         self.port = srv.getsockname()[1]
 
         self._accept_thread = threading.Thread(
-            target=self._accept_loop, daemon=True, name="airflow-link-accept"
+            target=self._accept_loop, daemon=True, name="airseam-link-accept"
         )
         self._send_thread = threading.Thread(
-            target=self._sender_loop, daemon=True, name="airflow-link-send"
+            target=self._sender_loop, daemon=True, name="airseam-link-send"
         )
         self._ping_thread = threading.Thread(
-            target=self._ping_loop, daemon=True, name="airflow-link-ping"
+            target=self._ping_loop, daemon=True, name="airseam-link-ping"
         )
         self._accept_thread.start()
         self._send_thread.start()
@@ -133,14 +133,14 @@ class AirflowLinkServer(QObject):
             txt_args.append(f"ip={lan_ip}")
         try:
             self._dns_proc = subprocess.Popen(
-                [exe, "-R", self._device_name, "_airflow-link._tcp", "local", str(self.port), *txt_args],
+                [exe, "-R", self._device_name, "_airseam-link._tcp", "local", str(self.port), *txt_args],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            self._log_fn(f"airflow link: mDNS advertised _airflow-link._tcp ({self._device_name}:{self.port} ip={lan_ip})")
+            self._log_fn(f"airseam link: mDNS advertised _airseam-link._tcp ({self._device_name}:{self.port} ip={lan_ip})")
         except OSError as exc:
-            self._log_fn(f"airflow link: mDNS advertise skipped ({exc})")
+            self._log_fn(f"airseam link: mDNS advertise skipped ({exc})")
 
     def _stop_mdns_advertiser(self) -> None:
         proc = self._dns_proc
@@ -367,7 +367,7 @@ class AirflowLinkServer(QObject):
             self._handle_client(conn, addr[0])
 
     def _handle_client(self, conn: socket.socket, peer_ip: str) -> None:
-        self._log_fn(f"airflow link: accepted TCP from {peer_ip}")
+        self._log_fn(f"airseam link: accepted TCP from {peer_ip}")
         # Replace any previous client cleanly
         with self._lock:
             old = self._client_sock
@@ -397,7 +397,7 @@ class AirflowLinkServer(QObject):
                 except socket.timeout:
                     continue
                 except OSError as exc:
-                    self._log_fn(f"airflow link: recv error from {peer_ip}: {exc}")
+                    self._log_fn(f"airseam link: recv error from {peer_ip}: {exc}")
                     break
                 if not chunk:
                     break
@@ -413,7 +413,7 @@ class AirflowLinkServer(QObject):
                     if mtype == "hello":
                         tok = str(msg.get("token") or "").strip()
                         if self._token and tok != self._token:
-                            self._log_fn(f"airflow link: rejected {peer_ip} (bad_token)")
+                            self._log_fn(f"airseam link: rejected {peer_ip} (bad_token)")
                             try:
                                 conn.sendall(encode_msg({"type": "error", "reason": "bad_token"}))
                             except OSError:
@@ -427,7 +427,7 @@ class AirflowLinkServer(QObject):
                         else:
                             self._set_ax_trusted(True)
                         label = f"{dev} ({peer_ip})"
-                        self._log_fn(f"airflow link: authenticated {label} ax_trusted={self._peer_ax_trusted}")
+                        self._log_fn(f"airseam link: authenticated {label} ax_trusted={self._peer_ax_trusted}")
                         self._set_connected(True, label)
                         try:
                             conn.sendall(encode_msg({
@@ -441,7 +441,7 @@ class AirflowLinkServer(QObject):
                     elif mtype == "status":
                         ax = msg.get("axTrusted")
                         if isinstance(ax, bool):
-                            self._log_fn(f"airflow link: status ax_trusted={ax}")
+                            self._log_fn(f"airseam link: status ax_trusted={ax}")
                             self._set_ax_trusted(ax)
                     elif mtype == "airplay_scan":
                         raw_names = msg.get("names")
@@ -449,7 +449,7 @@ class AirflowLinkServer(QObject):
                             names = sorted({str(x).strip() for x in raw_names if str(x).strip()})
                             if names != self._peer_airplay_names:
                                 self._peer_airplay_names = names
-                                self._log_fn(f"airflow link: mac airplay_scan={names}")
+                                self._log_fn(f"airseam link: mac airplay_scan={names}")
                                 self.mac_airplay_names_changed.emit(list(names))
                     elif mtype == "clipboard":
                         text = msg.get("text")

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Read-only AirPlay stream telemetry & link latency analyzer for Airflow.log."""
+"""Read-only AirPlay stream telemetry & link latency analyzer for Airseam.log."""
 
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ def parse_fps_plist(xml_text: str) -> dict | None:
 
 
 def extract_telemetry_samples(log_text: str) -> list[dict]:
-    """Extract both legacy XML -FPSdata blocks and compact telemetry lines from Airflow.log."""
+    """Extract both legacy XML -FPSdata blocks and compact telemetry lines from Airseam.log."""
     samples: list[dict] = []
     in_xml = False
     buf: list[str] = []
@@ -104,7 +104,7 @@ def extract_telemetry_samples(log_text: str) -> list[dict]:
 def summarize_samples(samples: list[dict]) -> str:
     """Format aggregate stream telemetry report."""
     if not samples:
-        return "Airflow.log 中暂无 -FPSdata 遥测样本（需客户端正在投屏且开启实时帧率遥测）。"
+        return "Airseam.log 中暂无 -FPSdata 遥测样本（需客户端正在投屏且开启实时帧率遥测）。"
 
     def _stats(key: str) -> tuple[float, float, float]:
         vals = [float(s[key]) for s in samples]
@@ -136,12 +136,12 @@ def summarize_samples(samples: list[dict]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Analyze Airflow AirPlay stream telemetry.")
+    parser = argparse.ArgumentParser(description="Analyze Airseam AirPlay stream telemetry.")
     parser.add_argument(
         "--log",
         type=Path,
-        default=Path(tempfile.gettempdir()) / "Airflow.log",
-        help="Path to Airflow.log",
+        default=Path(tempfile.gettempdir()) / "Airseam.log",
+        help="Path to Airseam.log",
     )
     parser.add_argument(
         "--ping",

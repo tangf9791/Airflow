@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Airflow —— Windows AirPlay 镜像接收器 & Mac 原生键鼠伴侣。
+"""Airseam —— Windows AirPlay 镜像接收器 & Mac 原生键鼠伴侣。
 
 核心机制：
   * --onedir 极速启动 + 后台线程初始化网络/Bonjour/防火墙，启动即展示画面；
   * 启动内置开源 uxplay.exe（子进程），接收 iPad / Mac 的系统原生 AirPlay 镜像；
   * 默认内嵌视频窗口（全屏拉伸 / 等比缩放 / 1:1 扩展屏），按 F2 随时切换；
-  * 配合 macOS 原生 Airflow Companion（mDNS 自动发现 + 6 位配对码），按 F4 接管/释放 Mac 键鼠与双向剪贴板；
+  * 配合 macOS 原生 Airseam Companion（mDNS 自动发现 + 6 位配对码），按 F4 接管/释放 Mac 键鼠与双向剪贴板；
   * 按 F1 打开设置面板，按 F5 重启投屏服务，按 ESC / Q 安全退出。
 """
 
@@ -28,7 +28,7 @@ from PyQt6.QtWidgets import (
     QPushButton, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
-from airflow_link import AirflowLinkServer
+from airseam_link import AirseamLinkServer
 from config import APP_NAME, Settings, load_settings, save_settings, set_autostart
 from i18n import set_language, tr
 from lanshare import LanShare
@@ -88,13 +88,13 @@ from win32_hooks import (
 )
 from win32_hooks import set_prevent_sleep as _win32_set_prevent_sleep
 
-APP_VERSION = "3.1.1"
-LOG_FILE = Path(tempfile.gettempdir()) / "Airflow.log"
+APP_VERSION = "3.2.0"
+LOG_FILE = Path(tempfile.gettempdir()) / "Airseam.log"
 _MAX_LOG_BYTES = 2 * 1024 * 1024
 
 
 def log(msg: str) -> None:
-    r"""极简日志，便于排查（%TEMP%\Airflow.log，超过 2MB 自动轮转）。"""
+    r"""极简日志，便于排查（%TEMP%\Airseam.log，超过 2MB 自动轮转）。"""
     try:
         if LOG_FILE.exists() and LOG_FILE.stat().st_size > _MAX_LOG_BYTES:
             os.replace(LOG_FILE, LOG_FILE.with_suffix(".log.old"))
@@ -341,7 +341,7 @@ class ReceiverWindow(QWidget):
         self._bonjour_repair_note: str = ""
         self._last_health_sig: str = ""
         self._lan = LanShare()
-        self._link = AirflowLinkServer(self, log_fn=log)
+        self._link = AirseamLinkServer(self, log_fn=log)
         self._link.connected_changed.connect(self._on_link_connected_changed)
         self._link.clipboard_received.connect(self._on_remote_clipboard_received)
         self._link.rtt_updated.connect(self._on_link_rtt_updated)
@@ -839,8 +839,8 @@ class ReceiverWindow(QWidget):
     def start(self) -> None:
         _ = self.winId()
         self._status.setText(tr(
-            f"Airflow {APP_VERSION} 正在启动…\n正在初始化投屏服务与网络环境…",
-            f"Airflow {APP_VERSION} starting…\nInitializing AirPlay receiver & network…",
+            f"Airseam {APP_VERSION} 正在启动…\n正在初始化投屏服务与网络环境…",
+            f"Airseam {APP_VERSION} starting…\nInitializing AirPlay receiver & network…",
         ))
         self._apply_display_mode()
         QApplication.processEvents()
@@ -1110,7 +1110,7 @@ class ReceiverWindow(QWidget):
             "安装完成后会自动继续，无需操作。",
             "First run: installing Apple Bonjour…\n"
             "Click Yes if User Account Control prompts.\n"
-            "Airflow will continue automatically once finished.",
+            "Airseam will continue automatically once finished.",
         ))
         QApplication.processEvents()
         self._bonjour_ok = install_bonjour(log_fn=log)
@@ -1135,7 +1135,7 @@ class ReceiverWindow(QWidget):
             if self._link.running:
                 self._set_mac_capture(False, "link disabled")
                 self._link.stop()
-                log("airflow link stopped")
+                log("airseam link stopped")
             return
         if not self._link.running:
             ok, msg = self._link.start(
@@ -1144,7 +1144,7 @@ class ReceiverWindow(QWidget):
                 device_name=self._settings.device_name,
                 advertise_mdns=True,
             )
-            log(f"airflow link: {msg if ok else 'failed: ' + msg}")
+            log(f"airseam link: {msg if ok else 'failed: ' + msg}")
             if ok and getattr(sys, "frozen", False):
                 ensure_link_firewall_rule(Path(sys.executable).resolve(), log_fn=log)
 
@@ -1169,7 +1169,7 @@ class ReceiverWindow(QWidget):
         )
 
     def _on_link_connected_changed(self, connected: bool, peer: str) -> None:
-        log(f"airflow link: connected={connected} peer={peer}")
+        log(f"airseam link: connected={connected} peer={peer}")
         if not connected:
             self._link_rtt_ms = None
             self._set_mac_capture(False, "link disconnected")
@@ -1177,7 +1177,7 @@ class ReceiverWindow(QWidget):
             self._show_overlay_toast(
                 tr(
                     "⚠ Mac 端辅助功能权限未生效 · 请在 Mac 辅助功能中先「-」移除再重新添加",
-                    "⚠ Mac Accessibility inactive · Remove (-) and re-add Airflow Companion on Mac",
+                    "⚠ Mac Accessibility inactive · Remove (-) and re-add Airseam Companion on Mac",
                 ),
                 6.0,
             )
@@ -1186,14 +1186,14 @@ class ReceiverWindow(QWidget):
         self._update_overlay()
 
     def _on_link_ax_trusted_changed(self, trusted: bool) -> None:
-        log(f"airflow link: mac ax_trusted={trusted}")
+        log(f"airseam link: mac ax_trusted={trusted}")
         if not trusted and self._mac_input_active:
             self._set_mac_capture(False, "mac accessibility revoked")
         if not trusted and self._link.is_connected:
             self._show_overlay_toast(
                 tr(
-                    "⚠ Mac 端辅助功能权限未生效 · 请在 Mac 辅助功能中先「-」移除 Airflow Companion 再重新添加",
-                    "⚠ Mac Accessibility inactive · Remove (-) and re-add Airflow Companion on Mac",
+                    "⚠ Mac 端辅助功能权限未生效 · 请在 Mac 辅助功能中先「-」移除 Airseam Companion 再重新添加",
+                    "⚠ Mac Accessibility inactive · Remove (-) and re-add Airseam Companion on Mac",
                 ),
                 6.0,
             )
@@ -1267,8 +1267,8 @@ class ReceiverWindow(QWidget):
             log("mac capture blocked: mac accessibility not trusted")
             self._show_overlay_toast(
                 tr(
-                    "⚠ Mac 端辅助功能权限未生效 · 请在 Mac 辅助功能中先「-」移除再重新添加 Airflow Companion",
-                    "⚠ Mac Accessibility inactive · Remove (-) and re-add Airflow Companion on Mac",
+                    "⚠ Mac 端辅助功能权限未生效 · 请在 Mac 辅助功能中先「-」移除再重新添加 Airseam Companion",
+                    "⚠ Mac Accessibility inactive · Remove (-) and re-add Airseam Companion on Mac",
                 ),
                 6.0,
             )
@@ -1333,7 +1333,7 @@ class ReceiverWindow(QWidget):
         if not self._link.is_connected:
             self._show_overlay_toast(
                 tr(
-                    "Mac 伴侣未连接 · 请检查 Mac 顶部 Airflow 图标及「本地网络」权限",
+                    "Mac 伴侣未连接 · 请检查 Mac 顶部 Airseam 图标及「本地网络」权限",
                     "Mac Companion disconnected · Check Mac menu bar icon & Local Network permission",
                 ),
                 5.0,
@@ -1351,8 +1351,8 @@ class ReceiverWindow(QWidget):
             log("mac capture blocked: mac accessibility not trusted")
             self._show_overlay_toast(
                 tr(
-                    "⚠ Mac 端辅助功能权限未生效 · 请在 Mac 辅助功能中先「-」移除再重新添加 Airflow Companion",
-                    "⚠ Mac Accessibility inactive · Remove (-) and re-add Airflow Companion on Mac",
+                    "⚠ Mac 端辅助功能权限未生效 · 请在 Mac 辅助功能中先「-」移除再重新添加 Airseam Companion",
+                    "⚠ Mac Accessibility inactive · Remove (-) and re-add Airseam Companion on Mac",
                 ),
                 6.0,
             )
@@ -1381,7 +1381,7 @@ class ReceiverWindow(QWidget):
         if exe is None:
             self._status.setText(tr(
                 "未找到 uxplay.exe\n请把它放到本程序同目录、uxplay\\ 子目录或 PATH 中",
-                "uxplay.exe not found\nPlace it next to Airflow.exe, in uxplay\\, or in PATH",
+                "uxplay.exe not found\nPlace it next to Airseam.exe, in uxplay\\, or in PATH",
             ))
             QTimer.singleShot(5000, self.shutdown)
             return
@@ -1928,7 +1928,7 @@ class ReceiverWindow(QWidget):
         self._refresh_health_ui()
         hint = tr(
             "\n可检查设置面板中的参数，或查看日志定位原因",
-            "\nCheck Settings or inspect Airflow.log for details",
+            "\nCheck Settings or inspect Airseam.log for details",
         ) if exit_code != 0 else ""
         self._status.setText(tr(
             f"uxplay 已退出（代码 {exit_code}）{hint}\n\n"
@@ -2247,7 +2247,7 @@ class ReceiverWindow(QWidget):
 # ================= 入口 =================
 def main() -> int:
     if "--version" in sys.argv:
-        print(f"Airflow {APP_VERSION}")
+        print(f"Airseam {APP_VERSION}")
         log(f"version: {APP_VERSION}")
         return 0
     settings = load_settings()
@@ -2268,9 +2268,9 @@ def main() -> int:
         except IndexError:
             screenshot = None
     if smoke_seconds is None and not no_uxplay:
-        mutex = kernel32.CreateMutexW(None, False, "Global\\AirflowReceiverMutex")
+        mutex = kernel32.CreateMutexW(None, False, "Global\\AirseamReceiverMutex")
         if mutex and kernel32.GetLastError() == 183:
-            log("another Airflow instance is running, exit")
+            log("another Airseam instance is running, exit")
             return 0
 
     _CURSOR_HIDER.force_restore()

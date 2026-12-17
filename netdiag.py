@@ -50,23 +50,23 @@ def diagnose() -> str:
     code, out = _run(["sc", "query", "Bonjour Service"])
     up = out.upper()
     if code != 0:
-        lines.append("Bonjour 服务：未安装（启动 Airflow 时会自动安装）")
+        lines.append("Bonjour 服务：未安装（启动 Airseam 时会自动安装）")
     elif "RUNNING" in up:
         lines.append("Bonjour 服务：运行中 ✓")
     elif "STOP_PENDING" in up:
-        lines.append("Bonjour 服务：正卡在 STOP_PENDING ⚠（需重启 Airflow 强制清理）")
+        lines.append("Bonjour 服务：正卡在 STOP_PENDING ⚠（需重启 Airseam 强制清理）")
     elif "START_PENDING" in up:
         lines.append("Bonjour 服务：正在启动…")
     else:
-        lines.append("Bonjour 服务：已安装但未运行 ⚠（重启 Airflow 会自动拉起）")
+        lines.append("Bonjour 服务：已安装但未运行 ⚠（重启 Airseam 会自动拉起）")
 
     code, out = _run(["netsh", "advfirewall", "firewall", "show", "rule",
-                      "name=Airflow uxplay", "verbose"])
+                      "name=Airseam uxplay", "verbose"])
     low = out.lower()
     if code == 0 and ("allow" in low or "允许" in low):
         lines.append("uxplay 防火墙放行：已配置 ✓")
     else:
-        lines.append("uxplay 防火墙放行：缺失（重启 Airflow 会自动添加，需点一次 UAC）")
+        lines.append("uxplay 防火墙放行：缺失（重启 Airseam 会自动添加，需点一次 UAC）")
 
     ps_profile = (
         f"(Get-NetConnectionProfile -InterfaceAlias '{adapter.replace(chr(39), chr(39)*2)}').NetworkCategory"

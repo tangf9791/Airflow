@@ -14,7 +14,7 @@ from pathlib import Path
 
 from i18n import current_lang
 
-APP_NAME = "Airflow"
+APP_NAME = "Airseam"
 CONFIG_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / APP_NAME
 CONFIG_FILE = CONFIG_DIR / "config.json"
 
@@ -213,7 +213,7 @@ _VALID = {
 
 @dataclass
 class Settings:
-    r"""程序设置（持久化到 %APPDATA%\Airflow\config.json）。"""
+    r"""程序设置（持久化到 %APPDATA%\Airseam\config.json）。"""
 
     language: str = "auto"                  # auto | zh | en
     device_name: str = "iPad-Screen"
@@ -246,8 +246,8 @@ class Settings:
     last_client_mac: str = ""               # 上次连接设备 MAC（用于查 IPv4）
     force_ipv4: bool = True                 # 关闭以太网 IPv6，强制 AirPlay 走 IPv4
     fps_telemetry: bool = True              # 启用 uxplay -FPSdata 实时帧率遥测
-    link_enabled: bool = True               # Airflow Mac 伴侣（窗口级键鼠 + 剪贴板）
-    link_port: int = 24810                  # Airflow Link 端口
+    link_enabled: bool = True               # Airseam Mac 伴侣（窗口级键鼠 + 剪贴板）
+    link_port: int = 24810                  # Airseam Link 端口
     link_token: str = ""                    # 配对口令（空=自动生成 6 位数字）
     link_swap_ctrl_cmd: bool = False        # 旧版兼容字段
     link_clipboard: bool = True             # 启用双向剪贴板同步
@@ -268,7 +268,12 @@ class Settings:
         if self.video_quality == "high":
             args.append("-h265")
         if self.video_size != "auto":
-            size_arg = f"{self.video_size}@{self.fps}" if self.fps > 30 else self.video_size
+            req_size = (
+                "1920x1088"
+                if (self.video_size == "1920x1080" and self.video_quality == "high")
+                else self.video_size
+            )
+            size_arg = f"{req_size}@{self.fps}" if self.fps > 30 else req_size
             args += ["-s", size_arg]
         if self.fps != 30:
             args += ["-fps", str(self.fps)]
@@ -288,11 +293,11 @@ class Settings:
         return args
 
 
-_OLD_APP_NAMES = ("iPadScreenReceiver", "AirMirror")
+_OLD_APP_NAMES = ("Airflow", "iPadScreenReceiver", "AirMirror")
 
 
 def _migrate_old_config() -> None:
-    r"""首次运行 Airflow 时，把历史版本的 config.json 迁移过来。"""
+    r"""首次运行 Airseam 时，把历史版本的 config.json 迁移过来。"""
     if CONFIG_FILE.exists():
         return
     appdata = Path(os.environ.get("APPDATA", str(Path.home())))

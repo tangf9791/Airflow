@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
-# PyInstaller 目录模式打包配置（Airflow v3.0+，极速启动）
-# 用法: pyinstaller --clean --noconfirm Airflow.spec
-# 产物: dist\Airflow\Airflow.exe
+# PyInstaller 目录模式打包配置（Airseam v3.0+，极速启动）
+# 用法: pyinstaller --clean --noconfirm Airseam.spec
+# 产物: dist\Airseam\Airseam.exe
 
 a = Analysis(
     ['main.py'],
@@ -29,7 +29,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='Airflow',
+    name='Airseam',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -50,5 +50,5 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name='Airflow',
+    name='Airseam',
 )

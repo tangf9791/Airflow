@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Lightweight ZH/EN localization helper for Airflow."""
+"""Lightweight ZH/EN localization helper for Airseam."""
 
 from __future__ import annotations
 

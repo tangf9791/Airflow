@@ -20,12 +20,12 @@ from PyQt6.QtWidgets import QApplication
 from config import APP_NAME
 from win32_hooks import shell32
 
-FIREWALL_RULE = "Airflow uxplay"
-FIREWALL_LINK_RULE = "Airflow Link"
+FIREWALL_RULE = "Airseam uxplay"
+FIREWALL_LINK_RULE = "Airseam Link"
 
 
 def runtime_dir() -> Path:
-    """固定运行目录（LOCALAPPDATA/Airflow），供旧版单文件解压兜底使用。"""
+    """固定运行目录（LOCALAPPDATA/Airseam），供旧版单文件解压兜底使用。"""
     return Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
 
 
@@ -82,7 +82,7 @@ def ensure_uxplay_runtime(app_version: str, log_fn=None) -> Path | None:
 
 
 def kill_orphan_uxplay(log_fn=None) -> None:
-    """清理没有 Airflow 托管的残留 uxplay（上次异常退出留下的）。"""
+    """清理没有 Airseam 托管的残留 uxplay（上次异常退出留下的）。"""
     log = log_fn or (lambda _m: None)
     try:
         res = subprocess.run(
@@ -145,18 +145,18 @@ def ensure_firewall_rule(exe: Path, log_fn=None) -> None:
 
 
 def ensure_link_firewall_rule(exe: Path, log_fn=None) -> None:
-    """确保 Airflow.exe 的伴侣/局域网分享入站规则存在（仅打包版，只需一次 UAC）。"""
+    """确保 Airseam.exe 的伴侣/局域网分享入站规则存在（仅打包版，只需一次 UAC）。"""
     log = log_fn or (lambda _m: None)
     if _firewall_rule_ok(exe, FIREWALL_LINK_RULE):
         return
-    log("firewall: 添加 Airflow Link 放行规则（如弹出 UAC 请点“是”）")
+    log("firewall: 添加 Airseam Link 放行规则（如弹出 UAC 请点“是”）")
     args = (f'/c netsh advfirewall firewall delete rule name="{FIREWALL_LINK_RULE}" >nul 2>&1 & '
             f'netsh advfirewall firewall add rule name="{FIREWALL_LINK_RULE}" dir=in action=allow '
             f'program="{exe}" enable=yes profile=any')
     try:
         shell32.ShellExecuteW(None, "runas", "cmd.exe", args, None, 0)
     except OSError as exc:
-        log(f"firewall: Airflow Link 调用失败 {exc}")
+        log(f"firewall: Airseam Link 调用失败 {exc}")
 
 
 def _bonjour_query_info() -> dict:
@@ -334,8 +334,8 @@ def repair_bonjour(log_fn=None, process_qt_events: bool = True) -> dict:
     except Exception:  # noqa: BLE001
         lan_ip = ""
     tmp = Path(tempfile.gettempdir())
-    script_file = tmp / "airflow_bonjour_repair.ps1"
-    result_file = tmp / "airflow_bonjour_repair.json"
+    script_file = tmp / "airseam_bonjour_repair.ps1"
+    result_file = tmp / "airseam_bonjour_repair.json"
     try:
         result_file.unlink(missing_ok=True)
     except OSError:

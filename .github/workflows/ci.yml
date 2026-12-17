@@ -21,30 +21,30 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          python -m py_compile main.py win32_hooks.py runtime_ops.py i18n.py config.py settings_dialog.py airflow_link.py link_protocol.py lanshare.py netutil.py netopt.py netdiag.py tools/stream_stats.py tests/test_core.py
+          python -m py_compile main.py win32_hooks.py runtime_ops.py i18n.py config.py settings_dialog.py airseam_link.py link_protocol.py lanshare.py netutil.py netopt.py netdiag.py tools/stream_stats.py tests/test_core.py
           python -m pytest -v
 
   build-mac-companion:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build Universal Airflow Companion.app & .dmg
+      - name: Build Universal Airseam Companion.app & .dmg
         run: |
           set -euo pipefail
           STAGE="build_mac"
-          APP="$STAGE/Airflow Companion.app"
+          APP="$STAGE/Airseam Companion.app"
           ICONSET="$STAGE/AppIcon.iconset"
           DMG_DIR="$STAGE/dmg"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$ICONSET" "$DMG_DIR"
 
-          swiftc -O -target arm64-apple-macos13.0 mac/AirflowCompanion.swift \
+          swiftc -O -target arm64-apple-macos13.0 mac/AirseamCompanion.swift \
             -framework AppKit -framework CoreGraphics -framework Network -framework ApplicationServices \
-            -o "$STAGE/AirflowCompanion-arm64"
-          swiftc -O -target x86_64-apple-macos13.0 mac/AirflowCompanion.swift \
+            -o "$STAGE/AirseamCompanion-arm64"
+          swiftc -O -target x86_64-apple-macos13.0 mac/AirseamCompanion.swift \
             -framework AppKit -framework CoreGraphics -framework Network -framework ApplicationServices \
-            -o "$STAGE/AirflowCompanion-x86_64"
-          lipo -create "$STAGE/AirflowCompanion-arm64" "$STAGE/AirflowCompanion-x86_64" \
-            -output "$APP/Contents/MacOS/AirflowCompanion"
+            -o "$STAGE/AirseamCompanion-x86_64"
+          lipo -create "$STAGE/AirseamCompanion-arm64" "$STAGE/AirseamCompanion-x86_64" \
+            -output "$APP/Contents/MacOS/AirseamCompanion"
 
           for s in 16 32 128 256 512; do
             sips -z $s $s mac/AppIcon.png --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
@@ -59,27 +59,27 @@ jobs:
           <plist version="1.0">
           <dict>
             <key>CFBundleExecutable</key>
-            <string>AirflowCompanion</string>
+            <string>AirseamCompanion</string>
             <key>CFBundleIconFile</key>
             <string>AppIcon</string>
             <key>CFBundleIdentifier</key>
-            <string>com.airflow.companion</string>
+            <string>com.airseam.companion</string>
             <key>CFBundleName</key>
-            <string>Airflow Companion</string>
+            <string>Airseam Companion</string>
             <key>CFBundlePackageType</key>
             <string>APPL</string>
             <key>CFBundleShortVersionString</key>
-            <string>3.1.1</string>
+            <string>3.2.0</string>
             <key>LSMinimumSystemVersion</key>
             <string>13.0</string>
             <key>LSUIElement</key>
             <true/>
             <key>NSBonjourServices</key>
             <array>
-              <string>_airflow-link._tcp</string>
+              <string>_airseam-link._tcp</string>
             </array>
             <key>NSLocalNetworkUsageDescription</key>
-            <string>Airflow Companion needs local network access to discover and connect to Airflow on your Windows PC.</string>
+            <string>Airseam Companion needs local network access to discover and connect to Airseam on your Windows PC.</string>
           </dict>
           </plist>
           EOF
@@ -87,8 +87,8 @@ jobs:
           codesign --force --deep --sign - "$APP"
           cp -R "$APP" "$DMG_DIR/"
           ln -s /Applications "$DMG_DIR/Applications"
-          hdiutil create -volname "Airflow Companion" -srcfolder "$DMG_DIR" -ov -format UDZO Airflow-Companion-universal.dmg
+          hdiutil create -volname "Airseam Companion" -srcfolder "$DMG_DIR" -ov -format UDZO Airseam-Companion-universal.dmg
       - uses: actions/upload-artifact@v4
         with:
-          name: Airflow-Companion-universal
-          path: Airflow-Companion-universal.dmg
+          name: Airseam-Companion-universal
+          path: Airseam-Companion-universal.dmg

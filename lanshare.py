@@ -16,19 +16,19 @@ from runtime_ops import mac_asset_text
 
 _DEFAULT_PORT = 8123
 _MAX_TRIES = 20
-RELEASE_DMG_URL = "https://github.com/tangf9791/Airflow/releases/latest/download/Airflow-Companion-universal.dmg"
+RELEASE_DMG_URL = "https://github.com/tangf9791/Airseam/releases/latest/download/Airseam-Companion-universal.dmg"
 
 _COPY = {
     "zh": {
-        "title": "Airflow · Mac 伴侣下载与配对",
-        "h1": "Airflow Mac 伴侣",
+        "title": "Airseam · Mac 伴侣下载与配对",
+        "h1": "Airseam Mac 伴侣",
         "sub": "原生菜单栏应用（Apple Silicon + Intel 通用）· 自动发现本机 · 键鼠接管与剪贴板同步",
         "code_label": "6 位配对口令",
         "addr": "Windows 地址：{ip}:{link_port}（支持局域网自动发现）",
         "copy_btn": "复制口令",
         "copied": "已复制 ✓",
         "dl_btn": "一键下载 Mac 伴侣 (.dmg)",
-        "s1": "双击打开 <b>Airflow-Companion.dmg</b>，把 <b>Airflow Companion</b> 拖进 <b>Applications（应用程序）</b>；",
+        "s1": "双击打开 <b>Airseam-Companion.dmg</b>，把 <b>Airseam Companion</b> 拖进 <b>Applications（应用程序）</b>；",
         "s2": "打开后会自动发现这台 Windows 电脑，在弹窗中输入上方 <b>6 位配对口令</b>；",
         "s3": "按提示在「系统设置 → 隐私与安全性」开启 <b>辅助功能</b> 与 <b>本地网络</b> 权限即可使用。",
         "warn": "首次打开如遇 macOS 提示“无法验证开发者”，前往「系统设置 → 隐私与安全性」底部点击一次 <b>「仍要打开」</b> 即可永久放行。",
@@ -40,15 +40,15 @@ _COPY = {
         "switch_href": "?lang=en",
     },
     "en": {
-        "title": "Airflow · Mac Companion Download & Pairing",
-        "h1": "Airflow Mac Companion",
+        "title": "Airseam · Mac Companion Download & Pairing",
+        "h1": "Airseam Mac Companion",
         "sub": "Universal macOS Menu-Bar App (Apple Silicon + Intel) · Auto-Discovery · Keyboard, Mouse & Clipboard",
         "code_label": "6-Digit Pairing Code",
         "addr": "Windows Host: {ip}:{link_port} (auto-discovered via Bonjour)",
         "copy_btn": "Copy Code",
         "copied": "Copied ✓",
         "dl_btn": "Download Mac Companion (.dmg)",
-        "s1": "Open <b>Airflow-Companion.dmg</b> and drag <b>Airflow Companion</b> into <b>Applications</b>;",
+        "s1": "Open <b>Airseam-Companion.dmg</b> and drag <b>Airseam Companion</b> into <b>Applications</b>;",
         "s2": "Launch the app — it auto-discovers this Windows PC; enter the <b>6-digit code</b> above;",
         "s3": "Grant <b>Accessibility</b> &amp; <b>Local Network</b> permissions when prompted.",
         "warn": "First launch note: if macOS blocks the ad-hoc signed app, open <b>System Settings → Privacy &amp; Security</b> and click <b>Open Anyway</b> once.",
@@ -125,7 +125,7 @@ _PAGE = """<!doctype html>
       </div>
     </div>
 
-    <a class="big" href="/Airflow-Companion.dmg">{{DL_BTN}}</a>
+    <a class="big" href="/Airseam-Companion.dmg">{{DL_BTN}}</a>
     <ol class="step">
       <li>{{S1}}</li>
       <li>{{S2}}</li>
@@ -166,7 +166,7 @@ def find_companion_dmg() -> Path | None:
     """查找随包或仓库本地预编译的 Mac Companion .dmg。"""
     app_dir = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
     meipass = Path(getattr(sys, "_MEIPASS", app_dir))
-    names = ("Airflow-Companion-universal.dmg", "Airflow-Companion.dmg")
+    names = ("Airseam-Companion-universal.dmg", "Airseam-Companion.dmg")
     for base in (app_dir, meipass, Path.cwd()):
         for name in names:
             for p in (base / "mac" / name, base / name):
@@ -185,14 +185,14 @@ def build_companion_script(share_port: int, link_port: int, link_token: str) -> 
         host = socket.gethostname().split(".")[0] + ".local"
     except OSError:
         host = ""
-    out = tpl.replace('PC_IP="__AIRFLOW_PC_IP__"', f'PC_IP="{ip}"')
+    out = tpl.replace('PC_IP="__AIRSEAM_PC_IP__"', f'PC_IP="{ip}"')
     if host:
-        out = out.replace('PC_HOST="__AIRFLOW_PC_HOST__"', f'PC_HOST="{host}"')
+        out = out.replace('PC_HOST="__AIRSEAM_PC_HOST__"', f'PC_HOST="{host}"')
     else:
-        out = out.replace('PC_HOST="__AIRFLOW_PC_HOST__"', 'PC_HOST=""')
-    out = out.replace('SHARE_PORT="__AIRFLOW_SHARE_PORT__"', f'SHARE_PORT="{share_port}"')
-    out = out.replace('LINK_PORT="__AIRFLOW_LINK_PORT__"', f'LINK_PORT="{link_port}"')
-    out = out.replace('LINK_TOKEN="__AIRFLOW_LINK_TOKEN__"', f'LINK_TOKEN="{link_token}"')
+        out = out.replace('PC_HOST="__AIRSEAM_PC_HOST__"', 'PC_HOST=""')
+    out = out.replace('SHARE_PORT="__AIRSEAM_SHARE_PORT__"', f'SHARE_PORT="{share_port}"')
+    out = out.replace('LINK_PORT="__AIRSEAM_LINK_PORT__"', f'LINK_PORT="{link_port}"')
+    out = out.replace('LINK_TOKEN="__AIRSEAM_LINK_TOKEN__"', f'LINK_TOKEN="{link_token}"')
     return out
 
 
@@ -234,7 +234,7 @@ def render_share_page(ip: str, share_port: int, link_port: int, link_token: str,
 
 
 class _Handler(BaseHTTPRequestHandler):
-    server_version = "AirflowLanShare/3.1"
+    server_version = "AirseamLanShare/3.2"
 
     def log_message(self, fmt, *args):
         pass
@@ -264,14 +264,14 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/x-apple-diskimage")
         self.send_header("Content-Disposition",
-                         'attachment; filename="Airflow-Companion-universal.dmg"')
+                         'attachment; filename="Airseam-Companion-universal.dmg"')
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(data)
 
     def _send_companion_sh(self) -> None:
-        share_port = int(getattr(self.server, "airflow_port", _DEFAULT_PORT))
+        share_port = int(getattr(self.server, "airseam_port", _DEFAULT_PORT))
         link_port = int(getattr(self.server, "link_port", 24810))
         link_token = str(getattr(self.server, "link_token", ""))
         text = build_companion_script(share_port, link_port, link_token)
@@ -287,9 +287,9 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _send_companion_swift(self) -> None:
-        text = mac_asset_text("AirflowCompanion.swift")
+        text = mac_asset_text("AirseamCompanion.swift")
         if text is None:
-            self.send_error(404, "AirflowCompanion.swift unavailable")
+            self.send_error(404, "AirseamCompanion.swift unavailable")
             return
         data = text.encode("utf-8")
         self.send_response(200)
@@ -315,16 +315,16 @@ class _Handler(BaseHTTPRequestHandler):
             path, query = self.path.split("?", 1)
         else:
             path, query = self.path, ""
-        if path in ("/Airflow-Companion.dmg", "/Airflow-Companion-universal.dmg", "/companion.dmg"):
+        if path in ("/Airseam-Companion.dmg", "/Airseam-Companion-universal.dmg", "/companion.dmg"):
             self._send_dmg()
         elif path in ("/companion.sh", "/companion"):
             self._send_companion_sh()
-        elif path == "/AirflowCompanion.swift":
+        elif path == "/AirseamCompanion.swift":
             self._send_companion_swift()
         elif path in ("/", "/index.html"):
             body = render_share_page(
                 cached_local_ip() or "127.0.0.1",
-                int(getattr(self.server, "airflow_port", 0)),
+                int(getattr(self.server, "airseam_port", 0)),
                 int(getattr(self.server, "link_port", 24810)),
                 str(getattr(self.server, "link_token", "")),
                 lang=self._detect_req_lang(query),
@@ -365,13 +365,13 @@ class LanShare:
             except OSError:
                 continue
             httpd.daemon_threads = True
-            httpd.airflow_port = p
+            httpd.airseam_port = p
             httpd.link_port = link_port
             httpd.link_token = link_token
             self._httpd = httpd
             self.port = p
             self._thread = threading.Thread(
-                target=httpd.serve_forever, daemon=True, name="airflow-lan-share")
+                target=httpd.serve_forever, daemon=True, name="airseam-lan-share")
             self._thread.start()
             return True, self.url()
         return False, "没有可用端口（8123 起已被占用）"

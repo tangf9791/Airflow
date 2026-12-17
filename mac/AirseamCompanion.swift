@@ -24,7 +24,7 @@ enum DisplayChoice: Equatable {
     case specific(CGDirectDisplayID)
 }
 
-final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AirseamCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var statusMenuItem: NSMenuItem!
     private var detailMenuItem: NSMenuItem!
@@ -37,7 +37,7 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var connection: NWConnection?
     private var browser: NWBrowser?
     private var airplayBrowser: NWBrowser?
-    private let netQueue = DispatchQueue(label: "com.airflow.companion.net")
+    private let netQueue = DispatchQueue(label: "com.airseam.companion.net")
     private var recvBuffer = Data()
     private var useBackupHost = false
     private var reconnectWork: DispatchWorkItem?
@@ -49,7 +49,7 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var discoveredAirPlayNames: [String] = []
     private var hasPromptedPairing = false
     private var pairingDialogOpen = false
-    private let logPath = "/tmp/airflow-companion.log"
+    private let logPath = "/tmp/airseam-companion.log"
 
     private var displayChoice: DisplayChoice = .auto
     private var leftButtonDown = false
@@ -82,19 +82,24 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     private var configURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/airseam-companion.json")
+    }
+
+    private var legacyConfigURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".config/airflow-companion.json")
     }
 
     private var launchAgentURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/LaunchAgents/com.airflow.companion.plist")
+            .appendingPathComponent("Library/LaunchAgents/com.airseam.companion.plist")
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         try? "".write(toFile: logPath, atomically: true, encoding: .utf8)
         loadConfig()
         parseCliArgs()
-        writeLog("launched v3.1.1 lang=\(isZh ? "zh" : "en") host=\(config.host) backup=\(config.backupHost ?? "") port=\(config.port) tokenLen=\(config.token.count)")
+        writeLog("launched v3.2.0 lang=\(isZh ? "zh" : "en") host=\(config.host) backup=\(config.backupHost ?? "") port=\(config.port) tokenLen=\(config.token.count)")
         setupStatusBar()
         let trusted = promptAccessibilityIfNeeded(prompt: true)
         lastReportedAxTrusted = trusted
@@ -143,7 +148,13 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     private func loadConfig() {
-        guard let data = try? Data(contentsOf: configURL),
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: configURL.path), fm.fileExists(atPath: legacyConfigURL.path) {
+            try? fm.createDirectory(at: configURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? fm.copyItem(at: legacyConfigURL, to: configURL)
+        }
+        let srcURL = fm.fileExists(atPath: configURL.path) ? configURL : legacyConfigURL
+        guard let data = try? Data(contentsOf: srcURL),
               let decoded = try? JSONDecoder().decode(CompanionConfig.self, from: data) else {
             return
         }
@@ -182,7 +193,7 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     private func setupStatusBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.title = "Airflow"
+        statusItem.button?.title = "Airseam"
 
         let menu = NSMenu()
         menu.delegate = self
@@ -229,7 +240,7 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         menu.addItem(loginMenuItem)
 
         menu.addItem(NSMenuItem.separator())
-        let quitItem = NSMenuItem(title: t("退出 Airflow 伴侣", "Quit Airflow Companion"), action: #selector(quitApp), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: t("退出 Airseam 伴侣", "Quit Airseam Companion"), action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
 
@@ -251,7 +262,7 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     private func startBonjourBrowser() {
         let params = NWParameters.tcp
-        let descriptor = NWBrowser.Descriptor.bonjourWithTXTRecord(type: "_airflow-link._tcp", domain: "local.")
+        let descriptor = NWBrowser.Descriptor.bonjourWithTXTRecord(type: "_airseam-link._tcp", domain: "local.")
         let b = NWBrowser(for: descriptor, using: params)
         browser = b
         b.browseResultsChangedHandler = { [weak self] results, _ in
@@ -350,7 +361,7 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
     private func rebuildDiscoveredMenu() {
         discoveredMenu?.removeAllItems()
         if discoveredPCs.isEmpty {
-            let empty = NSMenuItem(title: t("未扫描到运行中的 Airflow（请确认同一 Wi-Fi）", "No running Airflow PC found (same Wi-Fi required)"), action: nil, keyEquivalent: "")
+            let empty = NSMenuItem(title: t("未扫描到运行中的 Airseam（请确认同一 Wi-Fi）", "No running Airseam PC found (same Wi-Fi required)"), action: nil, keyEquivalent: "")
             empty.isEnabled = false
             discoveredMenu?.addItem(empty)
             return
@@ -415,10 +426,10 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
 
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = t("连接 Windows 端 Airflow", "Connect to Airflow on Windows")
+        alert.messageText = t("连接 Windows 端 Airseam", "Connect to Airseam on Windows")
         alert.informativeText = t(
             "在 Windows 投屏等待页或「设置 → Mac 控制」可查看 IP 与 6 位配对口令。",
-            "Find the Windows IP and 6-digit pairing code on the Airflow waiting screen or Settings -> Mac Control."
+            "Find the Windows IP and 6-digit pairing code on the Airseam waiting screen or Settings -> Mac Control."
         )
         alert.alertStyle = .informational
         alert.addButton(withTitle: t("连接并保存", "Connect & Save"))
@@ -489,11 +500,11 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             try? fm.removeItem(at: launchAgentURL)
             writeLog("launch at login disabled")
         } else {
-            let exePath = Bundle.main.executablePath ?? "/Applications/Airflow Companion.app/Contents/MacOS/AirflowCompanion"
+            let exePath = Bundle.main.executablePath ?? "/Applications/Airseam Companion.app/Contents/MacOS/AirseamCompanion"
             let dir = launchAgentURL.deletingLastPathComponent()
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
             let plist: [String: Any] = [
-                "Label": "com.airflow.companion",
+                "Label": "com.airseam.companion",
                 "ProgramArguments": [exePath],
                 "RunAtLoad": true,
             ]
@@ -618,18 +629,18 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
             self.updateDetailText()
             if self.isConnected {
                 let rttText = self.lastRttMs.map { " · \($0)ms" } ?? ""
-                self.statusItem.button?.title = trusted ? "Airflow ✓" : "Airflow ⚠"
+                self.statusItem.button?.title = trusted ? "Airseam ✓" : "Airseam ⚠"
                 self.statusMenuItem.title = trusted
                     ? self.t("状态：已连接 Windows\(rttText)", "Status: Connected\(rttText)")
                     : self.t("状态：已连接（⚠ 未获辅助功能权限，点击/键盘无效）", "Status: Connected (⚠ Accessibility required)")
             } else if self.config.token.isEmpty || self.config.host == "127.0.0.1" {
-                self.statusItem.button?.title = "Airflow ⚙"
+                self.statusItem.button?.title = "Airseam ⚙"
                 self.statusMenuItem.title = self.t(
                     "状态：未配对（点击「配对 / 修改 Windows 连接」）",
                     "Status: Not Paired (Click Pair / Edit Windows Host)"
                 )
             } else {
-                self.statusItem.button?.title = "Airflow…"
+                self.statusItem.button?.title = "Airseam…"
                 let hostText = self.activeTargetHost.isEmpty ? self.config.host : self.activeTargetHost
                 self.statusMenuItem.title = self.t(
                     "状态：等待连接 \(hostText):\(self.config.port)",
@@ -877,10 +888,10 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
         hasAlertedAxInvalid = true
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = t("Airflow Companion 需要重新授权辅助功能", "Airflow Companion Needs Accessibility Permission")
+        alert.messageText = t("Airseam Companion 需要重新授权辅助功能", "Airseam Companion Needs Accessibility Permission")
         alert.informativeText = t(
-            "检测到当前辅助功能权限未生效（更新 App 后 macOS 会使旧授权失效，即使列表里看起来仍勾选）。\n\n请点击下方按钮打开系统设置 → 隐私与安全性 → 辅助功能：\n1. 选中 Airflow Companion 并点左下角「-」移除；\n2. 再点「+」重新添加并开启开关。",
-            "Accessibility permission is inactive (macOS invalidates old grants after updating an app, even if the checkbox still appears checked).\n\nOpen System Settings -> Privacy & Security -> Accessibility:\n1. Select Airflow Companion and click '-' to remove it;\n2. Click '+' to add it again and toggle it on."
+            "检测到当前辅助功能权限未生效（更新 App 后 macOS 会使旧授权失效，即使列表里看起来仍勾选）。\n\n请点击下方按钮打开系统设置 → 隐私与安全性 → 辅助功能：\n1. 选中 Airseam Companion 并点左下角「-」移除；\n2. 再点「+」重新添加并开启开关。",
+            "Accessibility permission is inactive (macOS invalidates old grants after updating an app, even if the checkbox still appears checked).\n\nOpen System Settings -> Privacy & Security -> Accessibility:\n1. Select Airseam Companion and click '-' to remove it;\n2. Click '+' to add it again and toggle it on."
         )
         alert.alertStyle = .warning
         alert.addButton(withTitle: t("打开辅助功能设置", "Open Accessibility Settings"))
@@ -1148,6 +1159,6 @@ final class AirflowCompanionApp: NSObject, NSApplicationDelegate, NSMenuDelegate
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
-let delegate = AirflowCompanionApp()
+let delegate = AirseamCompanionApp()
 app.delegate = delegate
 app.run()

@@ -68,8 +68,8 @@ $adapters | ForEach-Object {
             }
         }
 }
-$log | Out-File -FilePath "$env:TEMP\airflow_netopt_result.txt" -Encoding utf8
-Write-Output "airflow-netopt-done"
+$log | Out-File -FilePath "$env:TEMP\airseam_netopt_result.txt" -Encoding utf8
+Write-Output "airseam-netopt-done"
 """
 
 
@@ -168,7 +168,7 @@ $up | ConvertTo-Json -Compress
 def _log(msg: str) -> None:
     try:
         from datetime import datetime
-        p = Path(tempfile.gettempdir()) / "Airflow.log"
+        p = Path(tempfile.gettempdir()) / "Airseam.log"
         with open(p, "a", encoding="utf-8") as f:
             f.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] net: {msg}\n")
     except OSError:
@@ -320,8 +320,8 @@ def set_ipv6_enabled(enabled: bool, adapter: str = "") -> str:
 def apply_tuning() -> str:
     """以管理员权限执行网络调优（会弹一次 UAC），并回读实际变更明细。"""
     tmp = Path(tempfile.gettempdir())
-    script = tmp / "airflow_netopt.ps1"
-    result_file = tmp / "airflow_netopt_result.txt"
+    script = tmp / "airseam_netopt.ps1"
+    result_file = tmp / "airseam_netopt_result.txt"
     try:
         result_file.unlink(missing_ok=True)
     except OSError:

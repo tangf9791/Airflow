@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Core unit & smoke tests for Airflow."""
+"""Core unit & smoke tests for Airseam."""
 
 from __future__ import annotations
 
@@ -21,12 +21,12 @@ import time  # noqa: E402
 import pytest  # noqa: E402
 from PyQt6.QtWidgets import QApplication  # noqa: E402
 
-import airflow_link  # noqa: E402
+import airseam_link  # noqa: E402
 import config  # noqa: E402
 import i18n  # noqa: E402
 import lanshare  # noqa: E402
 import link_protocol  # noqa: E402
-import main as airflow_main  # noqa: E402
+import main as airseam_main  # noqa: E402
 import netopt  # noqa: E402
 import netutil  # noqa: E402
 import runtime_ops  # noqa: E402
@@ -181,38 +181,38 @@ def test_settings_dialog_preserves_metadata():
 
 
 def test_parse_firewall_rule_ok():
-    exe = r"C:\Users\admin\AppData\Local\Airflow\uxplay\uxplay.exe"
+    exe = r"C:\Users\admin\AppData\Local\Airseam\uxplay\uxplay.exe"
     en_verbose = f"""
-Rule Name:                            Airflow uxplay
+Rule Name:                            Airseam uxplay
 Enabled:                              Yes
 Direction:                            In
 Program:                              {exe}
 Action:                               Allow
 """
     zh_verbose = f"""
-规则名称:                             Airflow uxplay
+规则名称:                             Airseam uxplay
 已启用:                               是
 方向:                                 入
 程序:                                 {exe}
 操作:                                 允许
 """
     non_verbose = """
-Rule Name:                            Airflow uxplay
+Rule Name:                            Airseam uxplay
 Enabled:                              Yes
 Action:                               Allow
 """
     disabled_rule = en_verbose.replace("Yes", "No")
     wrong_path = en_verbose.replace(exe, r"C:\Temp\_MEI1234\uxplay.exe")
 
-    assert airflow_main._parse_firewall_rule_ok(en_verbose, exe) is True
-    assert airflow_main._parse_firewall_rule_ok(zh_verbose, exe) is True
-    assert airflow_main._parse_firewall_rule_ok(non_verbose, exe) is False
-    assert airflow_main._parse_firewall_rule_ok(disabled_rule, exe) is False
-    assert airflow_main._parse_firewall_rule_ok(wrong_path, exe) is False
+    assert airseam_main._parse_firewall_rule_ok(en_verbose, exe) is True
+    assert airseam_main._parse_firewall_rule_ok(zh_verbose, exe) is True
+    assert airseam_main._parse_firewall_rule_ok(non_verbose, exe) is False
+    assert airseam_main._parse_firewall_rule_ok(disabled_rule, exe) is False
+    assert airseam_main._parse_firewall_rule_ok(wrong_path, exe) is False
 
 
 def test_compute_video_rect():
-    calc = airflow_main.ReceiverWindow._compute_video_rect
+    calc = airseam_main.ReceiverWindow._compute_video_rect
     assert calc(2560, 1440, "fullscreen", (1920, 1080)) == (0, 0, 2560, 1440)
     assert calc(2560, 1440, "fit", (1920, 1200)) == (128, 0, 2304, 1440)
     assert calc(2560, 1440, "native", (1920, 1080)) == (320, 180, 1920, 1080)
@@ -221,9 +221,9 @@ def test_compute_video_rect():
 
 def test_uxplay_output_connect_disconnect_and_dnssd(tmp_path, monkeypatch):
     _qapp()
-    monkeypatch.setattr(airflow_main, "save_settings", lambda _s: None)
+    monkeypatch.setattr(airseam_main, "save_settings", lambda _s: None)
     s = config.Settings(connect_sound=False, tray_enabled=False, status_overlay=False)
-    win = airflow_main.ReceiverWindow(s, no_uxplay=True)
+    win = airseam_main.ReceiverWindow(s, no_uxplay=True)
     try:
         class FakeProc:
             def __init__(self, text: str):
@@ -320,15 +320,15 @@ def test_uxplay_args_negotiation_and_telemetry():
 
 
 def test_classify_uxplay_fps_telemetry():
-    e1 = airflow_main._classify_uxplay_event("video stream rate: 119.8 fps")
+    e1 = airseam_main._classify_uxplay_event("video stream rate: 119.8 fps")
     assert e1["fps"] == 119.8
     assert e1["is_fps_only"] is True
 
-    e2 = airflow_main._classify_uxplay_event("FPS: 60.0")
+    e2 = airseam_main._classify_uxplay_event("FPS: 60.0")
     assert e2["fps"] == 60.0
     assert e2["is_fps_only"] is True
 
-    e3 = airflow_main._classify_uxplay_event(
+    e3 = airseam_main._classify_uxplay_event(
         "Begin streaming to GStreamer video pipeline\nFPS: 120.0"
     )
     assert e3["fps"] == 120.0
@@ -356,12 +356,12 @@ def test_percentile_and_vpn_hint():
 
 
 def test_log_rotation(tmp_path, monkeypatch):
-    log_path = tmp_path / "Airflow.log"
-    old_path = tmp_path / "Airflow.log.old"
-    log_path.write_bytes(b"x" * (airflow_main._MAX_LOG_BYTES + 10))
-    monkeypatch.setattr(airflow_main, "LOG_FILE", log_path)
+    log_path = tmp_path / "Airseam.log"
+    old_path = tmp_path / "Airseam.log.old"
+    log_path.write_bytes(b"x" * (airseam_main._MAX_LOG_BYTES + 10))
+    monkeypatch.setattr(airseam_main, "LOG_FILE", log_path)
 
-    airflow_main.log("rotated check")
+    airseam_main.log("rotated check")
     assert old_path.is_file()
     assert log_path.is_file()
     assert "rotated check" in log_path.read_text(encoding="utf-8")
@@ -392,7 +392,7 @@ _SAMPLE_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 
 
 def test_parse_fps_plist_and_chunked_uxplay_output(monkeypatch):
-    parsed = airflow_main._parse_fps_plist(_SAMPLE_PLIST)
+    parsed = airseam_main._parse_fps_plist(_SAMPLE_PLIST)
     assert parsed is not None
     assert parsed["encoder_fps"] == 60.0
     assert parsed["sent_fps"] == 58.0
@@ -401,11 +401,11 @@ def test_parse_fps_plist_and_chunked_uxplay_output(monkeypatch):
 
     _qapp()
     logged: list[str] = []
-    monkeypatch.setattr(airflow_main, "log", lambda msg: logged.append(msg))
-    monkeypatch.setattr(airflow_main, "save_settings", lambda _s: None)
+    monkeypatch.setattr(airseam_main, "log", lambda msg: logged.append(msg))
+    monkeypatch.setattr(airseam_main, "save_settings", lambda _s: None)
 
     s = config.Settings(connect_sound=False, tray_enabled=False, status_overlay=False, link_enabled=False)
-    win = airflow_main.ReceiverWindow(s, no_uxplay=True)
+    win = airseam_main.ReceiverWindow(s, no_uxplay=True)
     try:
         class FakeProc:
             def __init__(self, text: str):
@@ -445,9 +445,9 @@ def test_link_protocol_mapping_and_normalize():
     assert link_protocol.normalize_point(100, 100, 320, 180, 1920, 1080) is None
 
 
-def test_airflow_link_server_roundtrip():
+def test_airseam_link_server_roundtrip():
     app = _qapp()
-    srv = airflow_link.AirflowLinkServer()
+    srv = airseam_link.AirseamLinkServer()
     connected_events: list[tuple[bool, str]] = []
     clips: list[str] = []
     rtts: list[float] = []
@@ -517,15 +517,15 @@ def test_companion_script_and_stream_stats(monkeypatch):
     assert 'SHARE_PORT="8123"' in sh
     assert 'LINK_PORT="24810"' in sh
     assert 'LINK_TOKEN="654321"' in sh
-    assert "__AIRFLOW_SHARE_PORT__" not in sh
-    assert "__AIRFLOW_LINK_PORT__" not in sh
-    assert "__AIRFLOW_LINK_TOKEN__" not in sh
-    assert "__AIRFLOW_PC_HOST__" not in sh
+    assert "__AIRSEAM_SHARE_PORT__" not in sh
+    assert "__AIRSEAM_LINK_PORT__" not in sh
+    assert "__AIRSEAM_LINK_TOKEN__" not in sh
+    assert "__AIRSEAM_PC_HOST__" not in sh
     assert "NSLocalNetworkUsageDescription" in sh
     assert "codesign --force --deep --sign -" in sh
 
-    swift_src = runtime_ops.mac_asset_text("AirflowCompanion.swift")
-    assert swift_src is not None and "AirflowCompanionApp" in swift_src
+    swift_src = runtime_ops.mac_asset_text("AirseamCompanion.swift")
+    assert swift_src is not None and "AirseamCompanionApp" in swift_src
 
     log_blob = "[2026-12-12 18:02:11] uxplay: " + _SAMPLE_PLIST + "\n[2026-12-12 18:05:00] telemetry: sent=118/120fps rtt=12ms loss=0.000% tx=18.2/190Mbps\n"
     samples = stream_stats.extract_telemetry_samples(log_blob)
@@ -537,9 +537,9 @@ def test_companion_script_and_stream_stats(monkeypatch):
 
 def test_f4_toggle_sets_toast_when_disconnected(monkeypatch):
     _qapp()
-    monkeypatch.setattr(airflow_main, "log", lambda _m: None)
+    monkeypatch.setattr(airseam_main, "log", lambda _m: None)
     s = config.Settings(connect_sound=False, tray_enabled=False, status_overlay=False, link_enabled=False)
-    win = airflow_main.ReceiverWindow(s, no_uxplay=True)
+    win = airseam_main.ReceiverWindow(s, no_uxplay=True)
     try:
         win._toggle_mac_capture()
         assert "Mac 伴侣未连接" in win._toast_text
@@ -558,9 +558,9 @@ def test_config_trigger_and_alt_tab_validation():
     assert s.link_alt_tab_mode == "windows"
 
 
-def test_airflow_link_relative_delta_coalescing():
+def test_airseam_link_relative_delta_coalescing():
     app = _qapp()
-    srv = airflow_link.AirflowLinkServer()
+    srv = airseam_link.AirseamLinkServer()
     ok, _ = srv.start(port=0, token="112233")
     assert ok
 
@@ -595,9 +595,9 @@ def test_swift_and_setup_script_v2110_guards(monkeypatch):
     monkeypatch.setattr(lanshare, "cached_local_ip", lambda: "192.168.10.40")
     sh = lanshare.build_companion_script(share_port=8123, link_port=24810, link_token="999999")
     assert sh is not None
-    assert "tccutil reset Accessibility com.airflow.companion" in sh
+    assert "tccutil reset Accessibility com.airseam.companion" in sh
 
-    swift = runtime_ops.mac_asset_text("AirflowCompanion.swift")
+    swift = runtime_ops.mac_asset_text("AirseamCompanion.swift")
     assert swift is not None
     assert "CGWarpMouseCursorPosition" not in swift
     assert "localEventsSuppressionInterval = 0.0" in swift
@@ -606,7 +606,7 @@ def test_swift_and_setup_script_v2110_guards(monkeypatch):
 
 def test_quick_chooser_remember_disables_ask_on_connect(monkeypatch):
     _qapp()
-    monkeypatch.setattr(airflow_main, "save_settings", lambda _s: None)
+    monkeypatch.setattr(airseam_main, "save_settings", lambda _s: None)
     s = config.Settings(
         ask_on_connect=True,
         mac_mode="native",
@@ -615,7 +615,7 @@ def test_quick_chooser_remember_disables_ask_on_connect(monkeypatch):
         status_overlay=False,
         link_enabled=False,
     )
-    win = airflow_main.ReceiverWindow(s, no_uxplay=True)
+    win = airseam_main.ReceiverWindow(s, no_uxplay=True)
     try:
         win._client_type = "mac"
         win._apply_chooser_choice("fullscreen", remember=True)
@@ -643,7 +643,7 @@ def test_keymap_presets_and_hook_held_tracking():
     assert link_protocol.map_vk_and_mods(0xA4, ["alt"], "passthrough") == (0x3A, ["alt"])
 
     released: list[tuple[int, bool, list[str]]] = []
-    hook = airflow_main.GlobalHotkeyHook(
+    hook = airseam_main.GlobalHotkeyHook(
         0,
         key_forward_callback=lambda vk, down, mods: released.append((vk, down, mods)),
     )
@@ -656,7 +656,7 @@ def test_keymap_presets_and_hook_held_tracking():
 
 def test_fractional_delta_and_v2120_config_validation():
     app = _qapp()
-    srv = airflow_link.AirflowLinkServer()
+    srv = airseam_link.AirseamLinkServer()
     ok, _ = srv.start(port=0, token="445566")
     assert ok
 
@@ -721,8 +721,8 @@ def test_win32_is_window_owned_by_us(monkeypatch):
 
 def test_stream_gated_capture_and_settings_preservation(monkeypatch):
     _qapp()
-    monkeypatch.setattr(airflow_main, "log", lambda _m: None)
-    monkeypatch.setattr(airflow_main, "save_settings", lambda _s: None)
+    monkeypatch.setattr(airseam_main, "log", lambda _m: None)
+    monkeypatch.setattr(airseam_main, "save_settings", lambda _s: None)
     s = config.Settings(
         connect_sound=False,
         tray_enabled=False,
@@ -738,7 +738,7 @@ def test_stream_gated_capture_and_settings_preservation(monkeypatch):
     finally:
         dlg.close()
 
-    win = airflow_main.ReceiverWindow(s, no_uxplay=True)
+    win = airseam_main.ReceiverWindow(s, no_uxplay=True)
     try:
         win._link._connected = True
         win._connected = False
@@ -756,16 +756,16 @@ def test_stream_gated_capture_and_settings_preservation(monkeypatch):
 def test_lanshare_dmg_and_pairing_page():
     page = lanshare.render_share_page("192.168.10.40", 8123, 24810, "918273")
     assert "918273" in page
-    assert "/Airflow-Companion.dmg" in page
+    assert "/Airseam-Companion.dmg" in page
     assert "companion.sh" in page
     assert "192.168.10.40:24810" in page
 
 
 def test_mac_companion_v300_autodiscovery_and_guards():
-    swift = runtime_ops.mac_asset_text("AirflowCompanion.swift")
+    swift = runtime_ops.mac_asset_text("AirseamCompanion.swift")
     assert swift is not None
     assert "NWBrowser" in swift
-    assert "_airflow-link._tcp" in swift
+    assert "_airseam-link._tcp" in swift
     assert "LaunchAgents" in swift
     assert "NSAlert" in swift
     assert "CGWarpMouseCursorPosition" not in swift
@@ -775,11 +775,11 @@ def test_mac_companion_v300_autodiscovery_and_guards():
     sh = runtime_ops.mac_asset_text("setup-companion.sh")
     assert sh is not None
     assert "NSBonjourServices" in sh
-    assert "3.1.1" in sh
+    assert "3.2.0" in sh
 
 
 def test_runtime_ops_onedir_and_mdns_helpers(tmp_path, monkeypatch):
-    app_dir = tmp_path / "Airflow"
+    app_dir = tmp_path / "Airseam"
     internal = app_dir / "_internal"
     ux_exe = internal / "uxplay" / "uxplay.exe"
     ux_exe.parent.mkdir(parents=True)
@@ -789,9 +789,9 @@ def test_runtime_ops_onedir_and_mdns_helpers(tmp_path, monkeypatch):
     assert runtime_ops._is_onedir_meipass(app_dir, tmp_path / "_MEI12345") is False
 
     monkeypatch.setattr(sys, "frozen", True, raising=False)
-    monkeypatch.setattr(sys, "executable", str(app_dir / "Airflow.exe"), raising=False)
+    monkeypatch.setattr(sys, "executable", str(app_dir / "Airseam.exe"), raising=False)
     monkeypatch.setattr(sys, "_MEIPASS", str(internal), raising=False)
-    assert runtime_ops.ensure_uxplay_runtime("3.1.1") == ux_exe
+    assert runtime_ops.ensure_uxplay_runtime("3.2.0") == ux_exe
     assert runtime_ops.resolve_uxplay() == ux_exe
 
 
@@ -873,10 +873,10 @@ def test_hook_does_not_swallow_unmatched_keyup_or_buttonup(monkeypatch):
 
 def test_ax_trusted_handshake_and_capture_gate(monkeypatch):
     app = _qapp()
-    monkeypatch.setattr(airflow_main, "log", lambda _m: None)
-    monkeypatch.setattr(airflow_main, "save_settings", lambda _s: None)
+    monkeypatch.setattr(airseam_main, "log", lambda _m: None)
+    monkeypatch.setattr(airseam_main, "save_settings", lambda _s: None)
 
-    srv = airflow_link.AirflowLinkServer()
+    srv = airseam_link.AirseamLinkServer()
     ok, _ = srv.start(port=0, token="654321")
     assert ok
 
@@ -901,7 +901,7 @@ def test_ax_trusted_handshake_and_capture_gate(monkeypatch):
 
         # Gate inside ReceiverWindow refuses capture when axTrusted is False
         s = config.Settings(connect_sound=False, tray_enabled=False, status_overlay=False, link_enabled=False)
-        win = airflow_main.ReceiverWindow(s, no_uxplay=True)
+        win = airseam_main.ReceiverWindow(s, no_uxplay=True)
         try:
             win._link = srv
             win._connected = True
@@ -931,7 +931,7 @@ def test_ax_trusted_handshake_and_capture_gate(monkeypatch):
 
 
 def test_swift_v301_release_all_and_ax_status():
-    swift = runtime_ops.mac_asset_text("AirflowCompanion.swift")
+    swift = runtime_ops.mac_asset_text("AirseamCompanion.swift")
     assert swift is not None
     assert "release_all" in swift
     assert "releaseAllInputs" in swift
@@ -948,7 +948,7 @@ def test_i18n_language_switching_and_settings_dialog():
     assert any("Auto" in lbl for lbl, _ in en_sinks)
     dlg_en = SettingsDialog(config.Settings(language="en"), is_streaming=False)
     try:
-        assert dlg_en.windowTitle() == "Airflow · Settings"
+        assert dlg_en.windowTitle() == "Airseam · Settings"
     finally:
         dlg_en.close()
 
@@ -957,7 +957,7 @@ def test_i18n_language_switching_and_settings_dialog():
     assert any("自动" in lbl for lbl, _ in zh_sinks)
     dlg_zh = SettingsDialog(config.Settings(language="zh"), is_streaming=False)
     try:
-        assert dlg_zh.windowTitle() == "Airflow · 设置"
+        assert dlg_zh.windowTitle() == "Airseam · 设置"
     finally:
         dlg_zh.close()
 
@@ -974,17 +974,17 @@ def test_choose_uxplay_port_base_avoids_blocked_7100(monkeypatch):
 
 
 def test_socket_failed_event_triggers_port_recovery(monkeypatch):
-    evt = airflow_main._classify_uxplay_event("*** ERROR: raop_rtp_mirror initializing socket failed")
+    evt = airseam_main._classify_uxplay_event("*** ERROR: raop_rtp_mirror initializing socket failed")
     assert evt["socket_failed"] is True
 
     _qapp()
-    monkeypatch.setattr(airflow_main, "log", lambda _m: None)
-    monkeypatch.setattr(airflow_main, "save_settings", lambda _s: None)
+    monkeypatch.setattr(airseam_main, "log", lambda _m: None)
+    monkeypatch.setattr(airseam_main, "save_settings", lambda _s: None)
     scheduled: list[int] = []
-    monkeypatch.setattr(airflow_main.QTimer, "singleShot", lambda ms, _fn: scheduled.append(ms))
+    monkeypatch.setattr(airseam_main.QTimer, "singleShot", lambda ms, _fn: scheduled.append(ms))
 
     s = config.Settings(connect_sound=False, tray_enabled=False, status_overlay=False, link_enabled=False)
-    win = airflow_main.ReceiverWindow(s, no_uxplay=True)
+    win = airseam_main.ReceiverWindow(s, no_uxplay=True)
     try:
         class FakeProc:
             def __init__(self, text: str):
@@ -1015,10 +1015,10 @@ def test_lanshare_bilingual_and_zero_deskflow():
 
 
 def test_swift_v310_bilingual_and_guards():
-    swift = runtime_ops.mac_asset_text("AirflowCompanion.swift")
+    swift = runtime_ops.mac_asset_text("AirseamCompanion.swift")
     assert swift is not None
     assert "Locale.preferredLanguages" in swift
-    assert "launched v3.1.1" in swift
+    assert "launched v3.2.0" in swift
     assert "release_all" in swift
     assert "releaseAllInputs" in swift
     assert "axTrusted" in swift
@@ -1084,14 +1084,14 @@ def test_tcp_port_reachable_and_uxplay_ready_event():
         srv.close()
     assert runtime_ops.tcp_port_reachable(port, timeout=0.15) is False
 
-    evt = airflow_main._classify_uxplay_event("Initialized server socket(s)")
+    evt = airseam_main._classify_uxplay_event("Initialized server socket(s)")
     assert evt["ready"] is True
     assert evt["is_fps_only"] is False
 
 
-def test_airflow_link_airplay_scan_signal():
+def test_airseam_link_airplay_scan_signal():
     app = _qapp()
-    srv = airflow_link.AirflowLinkServer()
+    srv = airseam_link.AirseamLinkServer()
     scans: list[list[str]] = []
     srv.mac_airplay_names_changed.connect(lambda names: scans.append(names))
     ok, _ = srv.start(port=0, token="123456")
@@ -1119,7 +1119,7 @@ def test_airflow_link_airplay_scan_signal():
 
 
 def test_swift_v310_airplay_browser_and_guards():
-    swift = runtime_ops.mac_asset_text("AirflowCompanion.swift")
+    swift = runtime_ops.mac_asset_text("AirseamCompanion.swift")
     assert swift is not None
     assert "airplayBrowser" in swift
     assert "airplay_scan" in swift
@@ -1130,13 +1130,13 @@ def test_swift_v310_airplay_browser_and_guards():
 
 
 def test_uxplay_args_includes_nh():
-    args = config.Settings(device_name="Airflow-PC").uxplay_args()
+    args = config.Settings(device_name="Airseam-PC").uxplay_args()
     assert "-nh" in args
-    assert args[args.index("-n") + 1] == "Airflow-PC"
+    assert args[args.index("-n") + 1] == "Airseam-PC"
 
 
 def test_swift_virtual_cursor_tracking_guards():
-    swift = runtime_ops.mac_asset_text("AirflowCompanion.swift")
+    swift = runtime_ops.mac_asset_text("AirseamCompanion.swift")
     assert swift is not None
     assert "virtualCursor" in swift
     assert "lastInjectTime" in swift
@@ -1157,8 +1157,8 @@ def test_is_tcp_port_listening_and_loopback_ip_ignored(monkeypatch):
     assert runtime_ops.is_tcp_port_listening(port) is False
 
     _qapp()
-    monkeypatch.setattr(airflow_main, "log", lambda _m: None)
-    monkeypatch.setattr(airflow_main, "save_settings", lambda _s: None)
+    monkeypatch.setattr(airseam_main, "log", lambda _m: None)
+    monkeypatch.setattr(airseam_main, "save_settings", lambda _s: None)
     s = config.Settings(
         last_client_ip="192.168.10.241",
         connect_sound=False,
@@ -1166,7 +1166,7 @@ def test_is_tcp_port_listening_and_loopback_ip_ignored(monkeypatch):
         status_overlay=False,
         link_enabled=False,
     )
-    win = airflow_main.ReceiverWindow(s, no_uxplay=True)
+    win = airseam_main.ReceiverWindow(s, no_uxplay=True)
     try:
         class FakeProc:
             def __init__(self, text: str):
@@ -1288,8 +1288,8 @@ def test_parse_multicast_routes_recognizes_pinned_mdns():
 
 def test_mouse_hook_installed_only_on_demand(monkeypatch):
     _qapp()
-    monkeypatch.setattr(airflow_main, "log", lambda _m: None)
-    monkeypatch.setattr(airflow_main, "save_settings", lambda _s: None)
+    monkeypatch.setattr(airseam_main, "log", lambda _m: None)
+    monkeypatch.setattr(airseam_main, "save_settings", lambda _s: None)
 
     events: list[str] = []
 
@@ -1312,7 +1312,7 @@ def test_mouse_hook_installed_only_on_demand(monkeypatch):
         link_capture_trigger="click_and_hotkey",
         link_require_stream=False,
     )
-    win = airflow_main.ReceiverWindow(s, no_uxplay=True)
+    win = airseam_main.ReceiverWindow(s, no_uxplay=True)
     try:
         win._mouse_hook = _FakeMouseHook()
         # Idle: must uninstall / never stay installed while idle
@@ -1351,7 +1351,7 @@ def test_concealed_clipboard_formats_and_swift_guard():
     assert link_protocol.is_concealed_clipboard_formats(["Clipboard Viewer Ignore"]) is True
     assert link_protocol.is_concealed_clipboard_formats(["org.nspasteboard.ConcealedType"]) is True
 
-    swift = runtime_ops.mac_asset_text("AirflowCompanion.swift")
+    swift = runtime_ops.mac_asset_text("AirseamCompanion.swift")
     assert swift is not None
     assert "org.nspasteboard.ConcealedType" in swift
     assert "isSensitivePasteboard" in swift
@@ -1368,6 +1368,22 @@ def test_repair_bonjour_pins_mdns_before_start_and_netopt_quick_ack():
     ps_netopt = netopt._TUNING_PS
     assert "TcpAckFrequency" in ps_netopt
     assert "TCPNoDelay" in ps_netopt
+
+
+def test_1088_hevc_args_legacy_migration_and_gpl_license():
+    high_1080 = config.Settings(video_size="1920x1080", video_quality="high", fps=60).uxplay_args()
+    assert "1920x1088@60" in high_1080
+    assert "-h265" in high_1080
+
+    std_1080 = config.Settings(video_size="1920x1080", video_quality="standard", fps=60).uxplay_args()
+    assert "1920x1080@60" in std_1080
+
+    assert "Airflow" in config._OLD_APP_NAMES
+    assert config.APP_NAME == "Airseam"
+
+    lic = (ROOT / "LICENSE").read_text(encoding="utf-8", errors="ignore")
+    assert "GNU GENERAL PUBLIC LICENSE" in lic
+    assert "Version 3" in lic
 
 
 

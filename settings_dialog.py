@@ -228,8 +228,8 @@ class SettingsDialog(QDialog):
         kform.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
 
         self.link_check = QCheckBox(tr(
-            "启用 Airflow Mac 伴侣（窗口级键鼠操控 + 双向剪贴板）",
-            "Enable Airflow Mac Companion (keyboard, mouse & clipboard)"))
+            "启用 Airseam Mac 伴侣（窗口级键鼠操控 + 双向剪贴板）",
+            "Enable Airseam Mac Companion (keyboard, mouse & clipboard)"))
         self.link_check.setChecked(settings.link_enabled)
 
         self.link_clip_check = QCheckBox(tr(

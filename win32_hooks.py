@@ -342,7 +342,7 @@ def embed_sdl_window(child_hwnd: int, parent_hwnd: int) -> None:
 
 
 def is_window_owned_by_us(fg_hwnd: int, main_hwnd: int, uxplay_pid: int = 0) -> bool:
-    """判断前台窗口是否属于 Airflow 主窗口、其根属主或内嵌的 uxplay 子进程。"""
+    """判断前台窗口是否属于 Airseam 主窗口、其根属主或内嵌的 uxplay 子进程。"""
     if not fg_hwnd:
         return False
     if main_hwnd and fg_hwnd == main_hwnd:
@@ -360,7 +360,7 @@ def is_window_owned_by_us(fg_hwnd: int, main_hwnd: int, uxplay_pid: int = 0) -> 
 
 
 class GlobalHotkeyHook:
-    """低层键盘钩子：Airflow 热键与纯净 Mac 控制模式（内部追踪修饰键状态）。"""
+    """低层键盘钩子：Airseam 热键与纯净 Mac 控制模式（内部追踪修饰键状态）。"""
 
     def __init__(self, target_hwnd: int, dialog_check=None, settings_callback=None,
                  uxplay_pid_fn=None, restart_callback=None, present_callback=None,
