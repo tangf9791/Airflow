@@ -28,6 +28,13 @@ if ($adapters.Count -eq 0) {
 $targetKeywords = @("*EEE", "AdvancedEEE", "EnableGreenEthernet", "PowerSavingMode", "*InterruptModeration", "*FlowControl")
 $adapters | ForEach-Object {
     $name = $_.Name
+    $guid = [string]$_.InterfaceGuid
+    if ($guid) {
+        $ifKey = "HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$guid"
+        reg add $ifKey /v TcpAckFrequency /t REG_DWORD /d 1 /f | Out-Null
+        reg add $ifKey /v TCPNoDelay /t REG_DWORD /d 1 /f | Out-Null
+        $log += ("{0} / TCP Quick-ACK: TcpAckFrequency=1, TCPNoDelay=1" -f $name)
+    }
     Get-NetAdapterAdvancedProperty -Name $name -ErrorAction SilentlyContinue |
         Where-Object {
             ($targetKeywords -contains $_.RegistryKeyword) -or

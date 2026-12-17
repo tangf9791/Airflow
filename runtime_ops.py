@@ -241,6 +241,49 @@ function Get-BonjourStatus {
 }
 net stop "Bonjour Service" /y | Out-Null
 taskkill /IM mDNSResponder.exe /F | Out-Null
+$pinnedMdns = $false
+$lanAdapter = ''
+$lanIfIndex = $null
+if ($LanIp) {
+    $ipObj = Get-NetIPAddress -AddressFamily IPv4 -IPAddress $LanIp | Select-Object -First 1
+    if ($ipObj) {
+        $lanIfIndex = [int]$ipObj.InterfaceIndex
+        $lanAdapter = [string]$ipObj.InterfaceAlias
+    }
+}
+if (-not $lanIfIndex) {
+    $phys = Get-NetAdapter -Physical | Where-Object { $_.Status -eq 'Up' } | Select-Object -First 1
+    if ($phys) {
+        $lanIfIndex = [int]$phys.ifIndex
+        $lanAdapter = [string]$phys.Name
+    }
+}
+if ($lanIfIndex) {
+    $lanRoute = Get-NetRoute -DestinationPrefix '224.0.0.0/4' -InterfaceIndex $lanIfIndex -AddressFamily IPv4 | Select-Object -First 1
+    $lanMetric = if ($lanRoute) { [int]$lanRoute.RouteMetric + [int]$lanRoute.InterfaceMetric } else { 999999 }
+    $upIfs = @{}
+    Get-NetIPInterface -AddressFamily IPv4 | Where-Object { $_.ConnectionState -eq 'Connected' } | ForEach-Object {
+        $upIfs[[int]$_.ifIndex] = [int]$_.InterfaceMetric
+    }
+    $hasConflict = $false
+    foreach ($r in (Get-NetRoute -DestinationPrefix '224.0.0.0/4' -AddressFamily IPv4)) {
+        $idx = [int]$r.ifIndex
+        if ($idx -eq $lanIfIndex -or $r.InterfaceAlias -match 'Loopback' -or -not $upIfs.ContainsKey($idx)) { continue }
+        $ifaceMet = if ($r.InterfaceMetric -ne $null) { [int]$r.InterfaceMetric } else { $upIfs[$idx] }
+        $tot = [int]$r.RouteMetric + $ifaceMet
+        if ($tot -lt $lanMetric) {
+            $hasConflict = $true
+            break
+        }
+    }
+    $existingPin = Get-NetRoute -DestinationPrefix '224.0.0.251/32' -InterfaceIndex $lanIfIndex -AddressFamily IPv4 -PolicyStore ActiveStore | Select-Object -First 1
+    if ($hasConflict -or $existingPin) {
+        Remove-NetRoute -DestinationPrefix '224.0.0.251/32' -PolicyStore ActiveStore -Confirm:$false | Out-Null
+        New-NetRoute -DestinationPrefix '224.0.0.251/32' -InterfaceIndex $lanIfIndex -NextHop '0.0.0.0' -RouteMetric 1 -PolicyStore ActiveStore | Out-Null
+        $verifyPin = Get-NetRoute -DestinationPrefix '224.0.0.251/32' -InterfaceIndex $lanIfIndex -AddressFamily IPv4 -PolicyStore ActiveStore | Select-Object -First 1
+        if ($verifyPin) { $pinnedMdns = $true }
+    }
+}
 Start-Sleep -Milliseconds 300
 sc.exe start "Bonjour Service" | Out-Null
 Start-Sleep -Milliseconds 2500
@@ -265,49 +308,6 @@ if ($info.state -ne 'RUNNING') {
         Start-Sleep -Milliseconds 2600
         $info = Get-BonjourStatus
         if ($info.state -ne 'RUNNING' -and $info.exit_code -eq 1067) { $crashed1067 = $true }
-    }
-}
-$pinnedMdns = $false
-$lanAdapter = ''
-$lanIfIndex = $null
-if ($LanIp) {
-    $ipObj = Get-NetIPAddress -AddressFamily IPv4 -IPAddress $LanIp | Select-Object -First 1
-    if ($ipObj) {
-        $lanIfIndex = [int]$ipObj.InterfaceIndex
-        $lanAdapter = [string]$ipObj.InterfaceAlias
-    }
-}
-if (-not $lanIfIndex) {
-    $phys = Get-NetAdapter -Physical | Where-Object { $_.Status -eq 'Up' } | Select-Object -First 1
-    if ($phys) {
-        $lanIfIndex = [int]$phys.ifIndex
-        $lanAdapter = [string]$phys.Name
-    }
-}
-if ($info.state -eq 'RUNNING' -and $lanIfIndex) {
-    $lanRoute = Get-NetRoute -DestinationPrefix '224.0.0.0/4' -InterfaceIndex $lanIfIndex -AddressFamily IPv4 | Select-Object -First 1
-    $lanMetric = if ($lanRoute) { [int]$lanRoute.RouteMetric + [int]$lanRoute.InterfaceMetric } else { 999999 }
-    $upIfs = @{}
-    Get-NetIPInterface -AddressFamily IPv4 | Where-Object { $_.ConnectionState -eq 'Connected' } | ForEach-Object {
-        $upIfs[[int]$_.ifIndex] = [int]$_.InterfaceMetric
-    }
-    $hasConflict = $false
-    foreach ($r in (Get-NetRoute -DestinationPrefix '224.0.0.0/4' -AddressFamily IPv4)) {
-        $idx = [int]$r.ifIndex
-        if ($idx -eq $lanIfIndex -or $r.InterfaceAlias -match 'Loopback' -or -not $upIfs.ContainsKey($idx)) { continue }
-        $ifaceMet = if ($r.InterfaceMetric -ne $null) { [int]$r.InterfaceMetric } else { $upIfs[$idx] }
-        $tot = [int]$r.RouteMetric + $ifaceMet
-        if ($tot -lt $lanMetric) {
-            $hasConflict = $true
-            break
-        }
-    }
-    $existingPin = Get-NetRoute -DestinationPrefix '224.0.0.251/32' -InterfaceIndex $lanIfIndex -AddressFamily IPv4 -PolicyStore ActiveStore | Select-Object -First 1
-    if ($hasConflict -or $existingPin) {
-        Remove-NetRoute -DestinationPrefix '224.0.0.251/32' -PolicyStore ActiveStore -Confirm:$false | Out-Null
-        New-NetRoute -DestinationPrefix '224.0.0.251/32' -InterfaceIndex $lanIfIndex -NextHop '0.0.0.0' -RouteMetric 1 -PolicyStore ActiveStore | Out-Null
-        $verifyPin = Get-NetRoute -DestinationPrefix '224.0.0.251/32' -InterfaceIndex $lanIfIndex -AddressFamily IPv4 -PolicyStore ActiveStore | Select-Object -First 1
-        if ($verifyPin) { $pinnedMdns = $true }
     }
 }
 $payload = [ordered]@{

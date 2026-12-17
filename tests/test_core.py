@@ -1344,6 +1344,32 @@ def test_mouse_hook_installed_only_on_demand(monkeypatch):
         win.close()
 
 
+def test_concealed_clipboard_formats_and_swift_guard():
+    assert link_protocol.is_concealed_clipboard_formats([]) is False
+    assert link_protocol.is_concealed_clipboard_formats(["text/plain", "text/html"]) is False
+    assert link_protocol.is_concealed_clipboard_formats(["ExcludeClipboardContentFromMonitorProcessing"]) is True
+    assert link_protocol.is_concealed_clipboard_formats(["Clipboard Viewer Ignore"]) is True
+    assert link_protocol.is_concealed_clipboard_formats(["org.nspasteboard.ConcealedType"]) is True
+
+    swift = runtime_ops.mac_asset_text("AirflowCompanion.swift")
+    assert swift is not None
+    assert "org.nspasteboard.ConcealedType" in swift
+    assert "isSensitivePasteboard" in swift
+
+
+def test_repair_bonjour_pins_mdns_before_start_and_netopt_quick_ack():
+    import netopt
+
+    ps_repair = runtime_ops._REPAIR_BONJOUR_PS
+    pin_pos = ps_repair.index("224.0.0.251/32")
+    start_pos = ps_repair.index('sc.exe start "Bonjour Service"')
+    assert pin_pos < start_pos
+
+    ps_netopt = netopt._TUNING_PS
+    assert "TcpAckFrequency" in ps_netopt
+    assert "TCPNoDelay" in ps_netopt
+
+
 
 
 

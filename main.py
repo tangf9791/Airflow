@@ -32,7 +32,7 @@ from airflow_link import AirflowLinkServer
 from config import APP_NAME, Settings, load_settings, save_settings, set_autostart
 from i18n import set_language, tr
 from lanshare import LanShare
-from link_protocol import TOGGLE_KEY_VK
+from link_protocol import TOGGLE_KEY_VK, is_concealed_clipboard_formats
 from netutil import cached_local_ip, is_lan_ipv4, local_ip
 from runtime_ops import (
     FIREWALL_LINK_RULE,
@@ -80,6 +80,7 @@ from win32_hooks import (
     embed_sdl_window,
     find_windows_of_pid,
     get_window_class,
+    is_clipboard_concealed,
     is_window_owned_by_us,
     kernel32,
     shell32,
@@ -1210,6 +1211,11 @@ class ReceiverWindow(QWidget):
             return
         clip = QApplication.clipboard()
         if clip is None:
+            return
+        if is_clipboard_concealed():
+            return
+        md = clip.mimeData()
+        if md is not None and is_concealed_clipboard_formats(md.formats()):
             return
         text = clip.text()
         if not text or text == self._last_remote_clip:

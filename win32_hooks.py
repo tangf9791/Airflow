@@ -195,6 +195,10 @@ user32.CallNextHookEx.argtypes = [
     ctypes.c_void_p, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM,
 ]
 user32.CallNextHookEx.restype = ctypes.c_ssize_t
+user32.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+user32.RegisterClipboardFormatW.restype = wintypes.UINT
+user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
 
 if hasattr(user32, "GetWindowLongPtrW"):
     user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
@@ -252,6 +256,24 @@ class _SystemCursorHider:
 
 _CURSOR_HIDER = _SystemCursorHider()
 atexit.register(_CURSOR_HIDER.restore)
+
+
+_CONCEALED_CLIPBOARD_FORMATS = (
+    "ExcludeClipboardContentFromMonitorProcessing",
+    "Clipboard Viewer Ignore",
+)
+
+
+def is_clipboard_concealed() -> bool:
+    """Return True if the active Windows clipboard contains a password-manager exclusion marker."""
+    try:
+        for name in _CONCEALED_CLIPBOARD_FORMATS:
+            fmt = user32.RegisterClipboardFormatW(name)
+            if fmt and user32.IsClipboardFormatAvailable(fmt):
+                return True
+    except OSError:
+        return False
+    return False
 
 
 def set_prevent_sleep(enabled: bool, log_fn=None) -> bool:
